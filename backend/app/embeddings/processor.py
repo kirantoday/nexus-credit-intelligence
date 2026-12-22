@@ -187,6 +187,24 @@ class JobOutcome(StrEnum):
     FAILED = "failed"
     BLOCKED_INELIGIBLE = "blocked_ineligible"
     HELD = "held"
+    # A run-stopping provider signal whose disposition could not be saved. Not a
+    # job status: the row is left as it was (normally `processing`).
+    UNRECORDED = "unrecorded"
+
+
+class SessionOwnershipError(RuntimeError):
+    """The database session holds work this job does not own. A programming
+    error: it is never handled by writing on that session, which would commit
+    or discard the caller's work."""
+
+
+# Provider failures after which no further request may be sent in this run.
+_RUN_STOPPING_ERRORS = (
+    EmbeddingRateLimitError,
+    EmbeddingAuthError,
+    EmbeddingConfigurationError,
+    EmbeddingOwnershipLostError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +236,10 @@ class JobResult:
     # copies of what was persisted.
     retry_not_before: datetime | None = None
     hold_reason: str | None = None
+    # Set only for `UNRECORDED`: content-free names of the provider failure and
+    # of the database failure that prevented saving it.
+    provider_error: str | None = None
+    recording_error: str | None = None
 
 
 def process_job(
@@ -333,20 +355,6 @@ def process_job(
             reported_cost = estimate_cost_usd(
                 provider=spec.provider, model_id=spec.model_id, input_tokens=reported
             )
-            # Persisted evidence: tokens are the vendor's own count when a
-            # rejected response carried a valid one, otherwise unknown (None).
-            # An estimate is never written here as if it were actual usage.
-            store.record_call(
-                job,
-                spec=spec,
-                purpose=EmbeddingInputType.DOCUMENT,
-                batch_size=len(texts),
-                input_tokens=reported,
-                estimated_cost_usd=reported_cost,
-                latency_ms=_elapsed_ms(started),
-                success=False,
-                error_classification=classify(exc),
-            )
             if attempted:
                 # A request was actually issued, so it counts as a request
                 # against the run budget. Tokens: the vendor's count if known;
@@ -354,6 +362,8 @@ def process_job(
                 # timeout after sending, a dropped connection, any HTTP error,
                 # a response rejected locally); else none (never delivered).
                 # A local conservative counter, not a provider-enforced cap.
+                # Counted before any database write, so a failing write cannot
+                # lose it.
                 if reported is not None:
                     budget.record(tokens=reported, cost_usd=reported_cost)
                     tokens_used += reported
@@ -368,7 +378,40 @@ def process_job(
                     )
                 else:
                     budget.record(tokens=0, cost_usd=None)
-            return _failure(job, store, config, exc, embedded, replaced, unchanged, tokens_used)
+            try:
+                # Persisted evidence: tokens are the vendor's own count when a
+                # rejected response carried a valid one, otherwise unknown
+                # (None). An estimate is never written as if it were actual.
+                store.record_call(
+                    job,
+                    spec=spec,
+                    purpose=EmbeddingInputType.DOCUMENT,
+                    batch_size=len(texts),
+                    input_tokens=reported,
+                    estimated_cost_usd=reported_cost,
+                    latency_ms=_elapsed_ms(started),
+                    success=False,
+                    error_classification=classify(exc),
+                )
+                return _failure(job, store, config, exc, embedded, replaced, unchanged, tokens_used)
+            except Exception as recording:  # noqa: BLE001 - only the type name is kept
+                if not isinstance(exc, _RUN_STOPPING_ERRORS):
+                    raise
+                # Stop here. Writing again (the `run_job` backstop) would reuse
+                # a session that just failed and could overwrite the provider's
+                # signal with a database one.
+                return JobResult(
+                    JobOutcome.UNRECORDED,
+                    embedded=embedded,
+                    replaced=replaced,
+                    unchanged=unchanged,
+                    tokens_used=tokens_used,
+                    note="disposition_not_recorded",
+                    abort_run=True,
+                    retry_after_seconds=getattr(exc, "retry_after_seconds", None),
+                    provider_error=type(exc).__name__,
+                    recording_error=type(recording).__name__,
+                )
         latency_ms = _elapsed_ms(started)
 
         used_tokens = result.input_tokens if result.input_tokens is not None else estimated_tokens
@@ -454,6 +497,8 @@ def run_job(
         return process_job(
             job, store=store, provider=provider, spec=spec, budget=budget, config=config
         )
+    except SessionOwnershipError:
+        raise
     except Exception as exc:  # noqa: BLE001 - classified; message never persisted
         return _failure(job, store, config, exc, 0, 0, 0, 0)
 
@@ -519,7 +564,8 @@ def _failure(
     never left claimable. Rate limits delay the provider queue by the later of
     the vendor's delay and backoff, never earlier, or hold when the vendor
     delay is beyond the automatic limit. Other transient errors delay this job
-    only, with backoff, up to the attempt cap. Everything else fails."""
+    only, with backoff, up to the attempt cap. Everything else fails. A rate
+    limit on the final attempt fails the job and still ends the run."""
     classification = classify(exc)
     summary = safe_summary(exc)
 
@@ -605,6 +651,16 @@ def _failure(
         )
 
     store.mark_failed(job, error_classification=classification, error_message=summary)
+    if isinstance(exc, EmbeddingRateLimitError):
+        # The job is finished, but the vendor's limit is not: end this run so
+        # no further job is sent. Nothing durable carries this to a later run
+        # (a failed job cannot be `provider_wide`).
+        return result(
+            JobOutcome.FAILED,
+            note=summary,
+            abort_run=True,
+            retry_after_seconds=exc.retry_after_seconds,
+        )
     return result(JobOutcome.FAILED, note=summary)
 
 

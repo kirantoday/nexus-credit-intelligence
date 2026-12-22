@@ -211,6 +211,8 @@ def test_stale_recovery_delays_the_job_and_never_resurrects_exhausted_attempts()
     later = NOW + timedelta(seconds=45)
     recovered = repo.reclaim_stale_processing(
         db,  # type: ignore[arg-type]
+        provider="openai",
+        model="text-embedding-3-large",
         stale_after=NOW,
         max_attempts=3,
         retry_not_before=later,
@@ -224,9 +226,16 @@ def test_stale_recovery_delays_the_job_and_never_resurrects_exhausted_attempts()
 
 def test_the_stale_recovery_query_selects_only_processing_rows() -> None:
     db = FakeSession(rows=[])
-    repo.reclaim_stale_processing(db, stale_after=NOW, max_attempts=3)  # type: ignore[arg-type]
+    repo.reclaim_stale_processing(
+        db,  # type: ignore[arg-type]
+        provider="openai",
+        model="m",
+        stale_after=NOW,
+        max_attempts=3,
+    )
     sql = str(db.executed[0].compile(dialect=postgresql.dialect()))
     assert "status =" in sql and "started_at <" in sql
+    assert "embedding_provider =" in sql and "embedding_model =" in sql
     values = list(db.executed[0].compile(dialect=postgresql.dialect()).params.values())
     assert "processing" in values and "held" not in values  # holds are untouched
 

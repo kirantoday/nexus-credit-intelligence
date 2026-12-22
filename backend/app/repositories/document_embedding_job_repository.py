@@ -197,11 +197,16 @@ def claim_next_pending(
 def reclaim_stale_processing(
     db: Session,
     *,
+    provider: str,
+    model: str,
     stale_after: datetime,
     max_attempts: int,
     retry_not_before: datetime | None = None,
 ) -> list[DocumentEmbeddingJob]:
-    """`processing` rows older than `stale_after` belong to a worker that
+    """Only this `provider`/`model` queue is examined: that is the scope of the
+    exclusive worker lock, and age says nothing about a job another queue's
+    worker may still be running (all model versions share one lock).
+    `processing` rows older than `stale_after` belong to a worker that
     died mid-attempt: reset to `pending` (delayed until `retry_not_before`
     when given), unless the attempt budget is already spent, in which case
     they are failed rather than retried forever. `held` rows are never
@@ -211,6 +216,8 @@ def reclaim_stale_processing(
         select(JobModel)
         .where(
             JobModel.status == EmbeddingJobStatus.PROCESSING.value,
+            JobModel.embedding_provider == provider,
+            JobModel.embedding_model == model,
             JobModel.started_at < stale_after,
         )
         .with_for_update(skip_locked=True)

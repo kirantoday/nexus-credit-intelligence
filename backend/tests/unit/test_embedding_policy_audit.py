@@ -39,6 +39,14 @@ _SHA = "a" * 64
 class Db:
     """Session double that records the order of operations."""
 
+    # A clean session: no transaction and nothing pending.
+    new: tuple[()] = ()
+    dirty: tuple[()] = ()
+    deleted: tuple[()] = ()
+
+    def in_transaction(self) -> bool:
+        return False
+
     def __init__(self, log: list[str] | None = None, *, fail_commit: bool = False) -> None:
         self.log = log if log is not None else []
         self.fail_commit = fail_commit
@@ -448,11 +456,13 @@ def test_stale_recovery_uses_the_injected_clock_and_delays_the_recovered_job(
     )
     svc.reclaim_stale_jobs(
         Db(log),  # type: ignore[arg-type]
+        spec=SPEC,
         stale_after_seconds=900,
         max_attempts=3,
         clock=lambda: NOW,
         jitter=lambda: 0.0,
     )
+    assert seen["provider"] == SPEC.provider and seen["model"] == SPEC.model_id
     assert seen["stale_after"] == NOW - timedelta(seconds=900)
     assert seen["retry_not_before"] == NOW + timedelta(seconds=30)  # never immediate
     assert log == ["commit"]

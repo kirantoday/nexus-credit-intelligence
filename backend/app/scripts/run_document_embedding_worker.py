@@ -52,7 +52,12 @@ from typing import Any
 # misconfigured", which warrants a non-zero exit, as opposed to a rate limit
 # or budget stop, which is an expected reason to end a run early.
 _CONFIGURATION_STOP_NOTES = frozenset(
-    {"provider_unavailable", "provider_spec_mismatch", "worker_ownership_lost"}
+    {
+        "provider_unavailable",
+        "provider_spec_mismatch",
+        "worker_ownership_lost",
+        "disposition_not_recorded",
+    }
 )
 
 # Exit status when another worker already holds the exclusive lock. The run
@@ -239,6 +244,7 @@ def run(
 
         stale = svc.reclaim_stale_jobs(
             db,
+            spec=spec,
             stale_after_seconds=settings.embedding_stale_processing_after_seconds,
             max_attempts=settings.embedding_job_max_attempts,
         )
@@ -265,6 +271,13 @@ def run(
                 f"replaced={result.replaced} unchanged={result.unchanged} "
                 f"tokens={result.tokens_used} note={result.note}"
             )
+            if result.outcome.value == "unrecorded":
+                print(
+                    f"ERROR: {result.provider_error} could not be saved "
+                    f"({result.recording_error}); stopping. The job was not updated and no "
+                    "cooldown is stored, so check the database and vendor before running again.",
+                    file=sys.stderr,
+                )
             if result.retry_not_before is not None:
                 print(f"Next attempt is not before {result.retry_not_before.isoformat()}.")
             if result.retry_after_seconds is not None:

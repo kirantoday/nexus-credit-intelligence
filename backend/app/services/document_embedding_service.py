@@ -54,10 +54,12 @@ from app.embeddings.fingerprint import EMBEDDING_INPUT_TEMPLATE_VERSION, build_e
 from app.embeddings.processor import (
     ChunkToEmbed,
     JobContext,
+    JobOutcome,
     JobResult,
     PersistCounts,
     PersistItem,
     ProcessorConfig,
+    SessionOwnershipError,
     run_job,
 )
 from app.embeddings.scheduling import Clock, Jitter, plan_transient_retry, utc_now
@@ -298,6 +300,7 @@ def release_held_job(db: Session, *, job_id: uuid.UUID, released_by: str) -> Doc
 def reclaim_stale_jobs(
     db: Session,
     *,
+    spec: EmbeddingModelSpec,
     stale_after_seconds: int,
     max_attempts: int,
     clock: Clock = utc_now,
@@ -305,17 +308,25 @@ def reclaim_stale_jobs(
 ) -> list[DocumentEmbeddingJob]:
     """Called at the start of every worker invocation, by the holder of the
     exclusive worker lock. A normal run with nothing stale is a cheap no-op.
+    Recovery covers only `spec`'s provider and model, the scope that lock
+    protects; the lockless `fake` provider therefore only recovers fake jobs.
 
-    A `processing` row older than the threshold belongs to a dead worker. It
-    returns to `pending` **after a backoff delay** (never immediately) unless
-    its attempts are spent. `held` jobs are not `processing` and are never
-    touched. The dead worker may already have sent a request, so recovery is
-    at-least-once: the same batch can be sent, and billed, twice."""
+    A `processing` row of this queue older than the threshold belongs to a dead
+    worker. It returns to `pending` **after a backoff delay** (never
+    immediately) unless its attempts are spent. `held` jobs are not
+    `processing` and are never touched. The dead worker may already have sent a
+    request, so recovery is at-least-once: the same batch can be sent, and
+    billed, twice."""
     now = clock()
     stale_after = now - timedelta(seconds=stale_after_seconds)
     delay = plan_transient_retry(1, now=now, jitter=jitter)
     recovered = document_embedding_job_repository.reclaim_stale_processing(
-        db, stale_after=stale_after, max_attempts=max_attempts, retry_not_before=delay.not_before
+        db,
+        provider=spec.provider,
+        model=spec.model_id,
+        stale_after=stale_after,
+        max_attempts=max_attempts,
+        retry_not_before=delay.not_before,
     )
     db.commit()
     if recovered:
@@ -360,22 +371,44 @@ def count_chunks_needing_embedding(
     return needing
 
 
+def _require_no_pending_changes(db: Session) -> None:
+    """Refuses unflushed caller work. The app's sessions use `autoflush=False`,
+    so reads do not flush it and a rollback would silently discard it."""
+    if db.new or db.dirty or db.deleted:
+        raise SessionOwnershipError("the session holds uncommitted changes")
+
+
 class SqlJobStore:
     """Production `JobStore`: Postgres via the repositories. Every write
     commits its own unit of work; any failure inside one rolls back that
-    unit and re-raises for the processor to classify."""
+    unit and re-raises for the processor to classify.
+
+    **The store owns the session's transaction.** It commits and rolls back
+    freely, so it must be given a session with no work of its caller's.
+    `process_next_job` enforces that on entry. A direct user is only protected
+    against unflushed changes: already-flushed writes are not detectable here
+    and would be discarded or committed."""
 
     def __init__(self, db: Session, *, scope: RetrievalScope = PUBLIC_ALLOWLIST_SCOPE) -> None:
         self._db = db
         self._scope = scope
 
     def check_eligibility(self, job: JobContext) -> EligibilityDecision:
-        facts = public_document_approval_repository.load_eligibility_facts(
-            self._db,
-            research_document_id=job.research_document_id,
-            document_extraction_id=job.document_extraction_id,
-        )
-        return self._scope.evaluate(facts)
+        # The processor calls this immediately before each provider request, so
+        # the read transaction is ended here: none may stay open over external
+        # I/O. Every other store write commits its own unit of work, so there
+        # is nothing to lose, and the facts and chunks are plain domain values
+        # that cannot lazily reload. The worker lock uses its own connection.
+        _require_no_pending_changes(self._db)  # outside `try`: no rollback then
+        try:
+            facts = public_document_approval_repository.load_eligibility_facts(
+                self._db,
+                research_document_id=job.research_document_id,
+                document_extraction_id=job.document_extraction_id,
+            )
+            return self._scope.evaluate(facts)
+        finally:
+            self._db.rollback()
 
     def list_chunks(self, job: JobContext) -> list[ChunkToEmbed]:
         return [
@@ -627,7 +660,14 @@ def process_next_job(
     """Claims and fully processes at most one *due* pending job for this
     worker's provider/model/version. `None` means nothing was claimable: no
     pending job, every pending job is delayed, or a provider-wide delay or hold
-    applies (the normal, expected outcome most invocations)."""
+    applies (the normal, expected outcome most invocations).
+
+    `db` must have no open transaction: this function and the job store commit
+    and roll back on it. Flushed writes also leave a transaction open, so they
+    are refused too."""
+    if db.in_transaction():
+        raise SessionOwnershipError("the session already holds an uncommitted transaction")
+    _require_no_pending_changes(db)
     claimed = document_embedding_job_repository.claim_next_pending(
         db,
         provider=spec.provider,
@@ -654,6 +694,13 @@ def process_next_job(
     result = run_job(
         context, store=store, provider=provider, spec=spec, budget=budget, config=config
     )
+    if result.outcome is JobOutcome.UNRECORDED:
+        logger.error(
+            "embedding job %s: %s could not be recorded (%s); the job was not updated",
+            claimed.id,
+            result.provider_error,
+            result.recording_error,
+        )
     logger.info(
         "embedding job %s: outcome=%s embedded=%d replaced=%d unchanged=%d tokens=%d note=%s",
         claimed.id,
