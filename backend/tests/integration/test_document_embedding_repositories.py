@@ -1,12 +1,15 @@
 """Gated integration tests for the Milestone 10D.2 repositories and
 database constraints.
 
-**These did not run as part of the 10D.2 local implementation.** They need
-the shared Supabase `nexus` schema with draft migrations 0021/0022 applied
-(a separately approved step) and an explicit `NEXUS_ALLOW_EMBEDDING_DB_TESTS=1`
-— see `embedding_db_guard`. They are the only tests that can prove the
-upsert SQL, the partial unique indexes, the claim query, and the CHECK
-constraints; the unit tests deliberately do not claim to.
+**These have never been run.** They need a disposable database with draft
+migrations 0021, 0022 **and 0023** applied (0022 alone is not enough: the job
+model maps 0023 columns) and the fail-closed configuration in
+`embedding_db_guard`. The shared application database is refused. Approval is
+described in `docs/proposed/10D-database-approval-plan.md`.
+
+They are the only tests that can exercise the upsert SQL, the partial unique
+indexes, the claim query, and the CHECK constraints against PostgreSQL. They
+use one session, so they prove nothing about concurrency.
 """
 
 from __future__ import annotations

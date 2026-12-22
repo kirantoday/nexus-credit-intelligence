@@ -9,7 +9,11 @@ can safely hit the route with real, arbitrary queries against the live
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
+
+# Every route here queries the database, so it is gated (backend/tests/README.md).
+pytestmark = pytest.mark.requires_database
 
 
 def test_search_returns_200_with_expected_shape(client: TestClient) -> None:

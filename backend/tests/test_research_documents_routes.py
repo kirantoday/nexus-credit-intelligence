@@ -28,6 +28,9 @@ from app.api.routes.research_documents import _get_storage_client
 from app.main import app
 from app.storage.fake_storage_client import FakeStorageClient
 
+# Every route here queries the database, so it is gated (backend/tests/README.md).
+pytestmark = pytest.mark.requires_database
+
 _UNKNOWN_ID = str(uuid4())
 
 

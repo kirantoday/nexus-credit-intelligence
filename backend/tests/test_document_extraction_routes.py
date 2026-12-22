@@ -14,7 +14,11 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
+
+# Every route here queries the database, so it is gated (backend/tests/README.md).
+pytestmark = pytest.mark.requires_database
 
 _UNKNOWN_ID = str(uuid4())
 
