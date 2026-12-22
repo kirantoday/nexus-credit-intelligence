@@ -10,6 +10,7 @@ in `versions/` could be applied by an unrelated `upgrade head`.
 |---|---|
 | `0021_public_document_approval.py` | Schema settled. Ready to move once the database approval plan is approved. |
 | `0022_document_embeddings.py` | **DRAFT pending provider/model approval.** The `vector(N)` width (`EMBEDDING_DIMENSION`) is a pilot value that must be confirmed against the chosen model before this is moved. |
+| `0023_embedding_job_scheduling.py` | **DRAFT**, on top of `0022`; see below. |
 
 To promote a draft (only after the separate database approval — see
 `docs/proposed/10D-database-approval-plan.md`): move the file into

@@ -13,19 +13,25 @@ work, and no database was contacted.
 > `10D2-migration-review-and-approval-packets-2026-11-02.md` is kept as a record
 > of what was reviewed then.
 
+> **Revision note (Phase 2B.2a).** Test counts and code findings were corrected
+> against current source, and section 11 was added. Testing on a disposable CI
+> database and migrating a real database are **separate approvals**. Nothing in
+> sections 1–10 is changed into an approval, and section 11 approves no production
+> migration.
+
 ## 1. Executive summary
 
 - **Purpose.** The embedding feature (10D.2) needs a public-document allowlist, an
   embedding job queue, per-chunk vectors and a provider call ledger.
 - **Why 0022 is not enough.** 0022 creates the job table without retry delays,
   operator holds or the `held` status. The current ORM model maps six columns
-  that only 0023 adds, so at 0022 the worker, held-job release and four of the
-  six database tests would fail.
+  that only 0023 adds, so at 0022 the worker, held-job release and most of the
+  embedding database tests would fail.
 - **Why 0023 is required.** It adds those columns, the `held` status, three
   constraints and the blocker index the claim query is written for.
 - **Requested for approval:** (a) an ADR-013 exception for one disposable test
   database; (b) applying 0021 → 0022 → 0023 to it, one at a time; (c) running the
-  one guarded embedding test file against it.
+  two guarded embedding test files against it.
 - **Not requested:** any change to the shared or production database, promotion
   of the drafts in Git, running a worker, a provider call, deployment, or
   revision 0024.
@@ -85,7 +91,7 @@ Static expectations from reading the code. **Nothing here is runtime-verified.**
 | Approve / revoke document | fails | works | works | works |
 | Embedding worker | fails (after writing a start audit) | fails (same) | fails: missing columns | expected to work |
 | Held-job release | fails | fails | fails: missing columns | expected to work |
-| Embedding database tests (6) | refused by guard | refused by guard | refused by guard | expected to pass |
+| Embedding database tests (14: 8 repository, 6 concurrency) | refused by guard | refused by guard | refused by guard | expected to pass |
 | Draft migration unit tests | pass with drafts unpromoted, independent of any database ||||
 
 Requested-but-refused tests **fail**; they do not skip.
@@ -173,7 +179,8 @@ and the three drafts. This method is untested. Do not move the drafts in Git.
 8. Apply `0023`.
 9. Verify: six columns, four checks, two replaced or new indexes; revision `0023`.
 10. Run only
-    `pytest tests/integration/test_document_embedding_repositories.py`
+    `pytest tests/integration/test_document_embedding_repositories.py
+    tests/integration/test_embedding_claim_concurrency.py`
     with the section 4 variables.
 11. Review the results before anyone considers enabling a worker.
 
@@ -231,9 +238,14 @@ a new column or table and re-embedding.
 The test guard accepts `0023` only, so adopting `0024` means reviewing it, adding
 it to `SUPPORTED_REVISIONS` and listing its required objects.
 
-**Known open code findings** that this packet does not resolve include: a
-superseded worker can overwrite newer job state; a database error can mark a job
-failed; the worker has no schema check of its own.
+**Earlier code findings, rechecked against current source (static reading and
+offline tests only; no database evidence):**
+
+| Finding | Status in source |
+|---|---|
+| A superseded worker can overwrite newer job state | Addressed: writes are fenced by claim token (`document_embedding_job_repository.py`). Real-database behaviour unverified |
+| A database error can mark a job failed | Addressed: storage failures are classified separately (commit `447570d`; `test_embedding_database_failures.py`) |
+| The worker has no schema check of its own | Addressed: `embedding_schema_repository.find_schema_problems` |
 
 ## 10. Documentation consistency
 
@@ -245,3 +257,21 @@ failed; the worker has no schema check of its own.
 | `10D2-addendum-…`, ADR-021 amendment | Historical records; unchanged |
 | `backend/alembic/drafts/README.md` | Its first table lists 0021 and 0022; its later section covers 0023. Unchanged |
 | `backend/tests/unit/test_embedding_migration_drafts.py` | Guards 0021 and 0022; the 0023 test is separate. Unchanged |
+
+## 11. Disposable CI database (ADR-022, Proposed)
+
+This is an alternative to the Supabase target of section 4 **for testing only**.
+Tooling: `backend/tests/ci_database/`. Inactive workflow:
+`docs/proposed/10D-ci-database-workflow.yml.template`. Configuration and limits:
+`backend/tests/README.md`.
+
+| Step | Approval | State |
+|---|---|---|
+| Tooling and offline tests | Given (Phase 2B.2a) | Implemented; no database contacted |
+| Accept ADR-022 | Repository maintainer | Pending |
+| Activate the workflow; first bootstrap to 0023 (Phase 2B.2b) | Separate | Pending. Applying the drafts there is conditionally approved |
+| Integration and concurrency suite (Phase 2B.3) | Separate | Pending. pytest is not yet wired to this database |
+| Promote drafts or migrate any real database | Separate | Not requested |
+
+The embedding and general guards of section 4 do not accept this database
+(loopback, no TLS). Running the suite there needs a reviewed wiring change.

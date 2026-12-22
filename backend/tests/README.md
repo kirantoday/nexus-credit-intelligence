@@ -65,6 +65,50 @@ disposable. Commit containment through savepoints is unit-tested with fakes only
 **TLS.** `sslmode=require` encrypts but does not verify the server's name.
 `verify-full` with a trusted root certificate should be required later.
 
+## Disposable CI database (ADR-022, Proposed; never run)
+
+`tests/ci_database/` bootstraps one PostgreSQL inside a GitHub Actions job. It is
+a separate profile: the contracts above are unchanged and still refuse loopback.
+Nothing runs it today, and `pytest` is not connected to it.
+
+```
+python -m tests.ci_database.run provision
+python -m tests.ci_database.run migrate released|0021|0022|0023
+python -m tests.ci_database.run verify
+```
+
+**Configuration** is set only by the workflow template
+(`docs/proposed/10D-ci-database-workflow.yml.template`): GitHub-hosted Linux, this
+repository, a push to `ci-database/**`, `127.0.0.1:55432`, database
+`nexus_ci_<run>_<attempt>`, a matching confirmation string, two independent
+per-run markers and one password per role. No URL is accepted. Any application,
+URL, libpq, provider or other test-contract variable, or a `.env` file, refuses
+the run.
+
+**Trust.** The job creates the container and passes a nonce as `cluster_name`,
+which only takes effect at server start. Provisioning needs an untouched server
+with that nonce, creates the database, then writes the marker. It cannot adopt an
+existing database.
+
+**Roles.** `nexus_ci_bootstrap` provisions and then loses its password;
+`nexus_ci_migrator` owns the schema; `nexus_ci_tester` has row access only.
+
+**Image.** `pgvector/pgvector:0.8.0-pg17`, pinned by digest: PostgreSQL 17.6 and
+pgvector 0.8.0 according to Docker Hub registry metadata. Never pulled here; the
+tooling checks server and extension versions at run time.
+
+**Limits.** Environment checks can be forged on purpose. Job steps share one
+machine. The image is not Supabase (no pooler, different roles).
+
+**Not implemented yet:** pytest fixtures for this database, and downgrade or
+failure checks. Planned for the latter, in the disposable database only: a failed
+revision leaves the recorded version unchanged; the 0023 downgrade refuses while
+a job is `held`; 0023 to 0020 and back succeeds. Disposal, not downgrade, is the
+cleanup.
+
+**Removal.** Delete the workflow (if activated), this directory, its
+`test_ci_database_*` tests and support module, and the template.
+
 ## Live provider tests
 
 Name each provider. There is no "all".
