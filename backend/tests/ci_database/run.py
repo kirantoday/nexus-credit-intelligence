@@ -1,0 +1,112 @@
+"""Command line for the guarded workflow:
+
+    python -m tests.ci_database.run provision
+    python -m tests.ci_database.run migrate released|0021|0022|0023
+    python -m tests.ci_database.run verify
+
+The profile is validated before anything else. Then `tests.isolation` is
+installed, so the driver can reach only the target the profile built. No
+subprocess is started and no URL, password or driver message is printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
+
+from app.repositories import embedding_schema_repository
+from tests import isolation
+from tests.ci_database import migrate, provision, verify
+from tests.ci_database.profile import CiProfile, CiProfileRefusal, load_profile
+from tests.ci_database.verify import CiVerificationError
+from tests.integration.embedding_db_guard import GuardRefusal
+
+_OPTIONS = "-c statement_timeout=120000 -c lock_timeout=10000"
+
+
+def _engine(factory: Callable[..., Any], url: URL, *, search_path: str = "", **kwargs: Any) -> Any:
+    options = _OPTIONS + (f" -c search_path={search_path}" if search_path else "")
+    return factory(
+        url,
+        poolclass=NullPool,
+        connect_args={"options": options, "connect_timeout": 10, "prepare_threshold": None},
+        **kwargs,
+    )
+
+
+def _provision(profile: CiProfile, factory: Callable[..., Any]) -> None:
+    maintenance = profile.url(provision.MAINTENANCE_DATABASE)
+    with isolation.permitted_database(maintenance):
+        engine = _engine(factory, maintenance, isolation_level="AUTOCOMMIT")
+        with engine.connect() as connection:
+            provision.verify_untouched_server(connection, profile)
+            provision.create_database(connection, profile)
+    with isolation.permitted_database(profile.url()):
+        engine = _engine(factory, profile.url(), isolation_level="AUTOCOMMIT")
+        with engine.connect() as connection:
+            provision.prepare_database(connection, profile)
+
+
+def _verify(profile: CiProfile, factory: Callable[..., Any]) -> None:
+    """As the restricted role: identity, limits, and the worker's schema preflight."""
+    with isolation.permitted_database(profile.url()):
+        engine = _engine(factory, profile.url(), search_path="nexus,public")
+        with engine.connect() as connection, connection.begin():
+            verify.run(connection, "SET TRANSACTION READ ONLY")
+            verify.verify_target(connection, profile)
+            verify.verify_extensions(connection)
+            verify.verify_revision(connection, "0023")
+            verify.verify_tester_grants(connection, "0023")
+            with Session(bind=connection) as session:
+                problems = embedding_schema_repository.find_schema_problems(session)
+            if problems:
+                raise CiVerificationError(f"schema preflight reported {len(problems)} problem(s)")
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    engine_factory: Callable[..., Any] | None = None,
+    env: dict[str, str] | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(prog="tests.ci_database.run")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("provision")
+    commands.add_parser("migrate").add_argument("stage", choices=sorted(migrate.STAGES))
+    commands.add_parser("verify")
+    args = parser.parse_args(argv)
+    factory = engine_factory or create_engine
+
+    try:
+        profile = load_profile(env, purpose=args.command)
+        isolation.install()
+        if args.command == "provision":
+            _provision(profile, factory)
+        elif args.command == "verify":
+            _verify(profile, factory)
+        else:
+            with isolation.permitted_database(profile.url()):
+                migrate.run_stage(_engine(factory, profile.url()), profile, args.stage)
+    except CiProfileRefusal as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    except (CiVerificationError, GuardRefusal) as exc:
+        print(f"verification failed: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - driver messages quote SQL and targets
+        state = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        print(f"failed: {type(exc).__name__} (sqlstate {state})", file=sys.stderr)
+        return 1
+    print(f"{args.command}: ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
