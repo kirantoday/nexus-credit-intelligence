@@ -1,87 +1,247 @@
-# Milestone 10D — Future approval plan: shared-database migration and integration tests
+# Milestone 10D — Database approval packet: migrations 0021, 0022 and 0023
 
-Status: **proposal for a separate approval.** 10D.2 applied no migration, ran
-no integration test, and connected to no database. This plan exists so that
-approval can be requested deliberately, with eyes open to the shared-database
-risk. It does not authorize anything by itself.
+**DRAFT — PENDING PROJECT OWNER APPROVAL**
 
-## Why this needs its own approval
+Preparing this document was authorized. **Running anything in it is not.** No
+migration has been applied, rendered against a database or promoted by this
+work, and no database was contacted.
 
-`CLAUDE.md` forbids local PostgreSQL and `ADR-013` forbids a separate Supabase
-project, so the only place the new SQL (partial unique indexes, the guarded
-upsert, `vector_dims` CHECK, `FOR UPDATE SKIP LOCKED`) can ever be proven is the
-**shared Supabase `nexus` schema**, which also serves another application. A
-rolled-back test transaction does not make that risk-free: it takes locks,
-counts toward connection limits, and any applied migration is permanent until
-downgraded.
+> **Revision note (Phase 2A.2A).** This replaces the earlier version of this plan,
+> which covered 0021 and 0022 only and proposed testing against the shared
+> schema. Nothing in the earlier version was approved, and no earlier approval
+> included 0023. The dated review in
+> `10D2-migration-review-and-approval-packets-2026-11-02.md` is kept as a record
+> of what was reviewed then.
 
-## Preconditions (all required)
+## 1. Executive summary
 
-1. Provider/model decision approved, so the vector width in draft `0022` is
-   confirmed or corrected (a width cannot be changed in place afterwards).
-2. Read-only live checks completed and reviewed: installed `pgvector` version;
-   `nexus.alembic_version` is at `0020` (and `0019`/`0020` really applied); row
-   counts for `research_document`, `document_extraction`, `document_chunk`;
-   count of `restricted` documents; no other Nexus object named like the new
-   tables; `nexus` not exposed through PostgREST.
-3. A recent restorable backup or Supabase point-in-time-recovery window confirmed
-   by the person who owns the project, with the other application's owner told.
-4. Python 3.12 environment working and the full local suite green.
-5. Drafts re-validated offline (see below).
+- **Purpose.** The embedding feature (10D.2) needs a public-document allowlist, an
+  embedding job queue, per-chunk vectors and a provider call ledger.
+- **Why 0022 is not enough.** 0022 creates the job table without retry delays,
+  operator holds or the `held` status. The current ORM model maps six columns
+  that only 0023 adds, so at 0022 the worker, held-job release and four of the
+  six database tests would fail.
+- **Why 0023 is required.** It adds those columns, the `held` status, three
+  constraints and the blocker index the claim query is written for.
+- **Requested for approval:** (a) an ADR-013 exception for one disposable test
+  database; (b) applying 0021 → 0022 → 0023 to it, one at a time; (c) running the
+  one guarded embedding test file against it.
+- **Not requested:** any change to the shared or production database, promotion
+  of the drafts in Git, running a worker, a provider call, deployment, or
+  revision 0024.
 
-## Offline validation before any execution
+## 2. Migration inventory
 
-- `tests/unit/test_embedding_migration_drafts.py` (structure, chain, schema,
-  extension-safety, vector-width parity).
-- Generate the SQL without a connection and review it by eye:
-  `alembic upgrade 0020:0022 --sql` using a throwaway scripts dir that copies
-  `alembic/versions` plus the two drafts (so the real `versions/` is never
-  touched), and `alembic downgrade 0022:0020 --sql`. Alembic's offline mode only
-  needs a URL string for the dialect (`alembic/env.py:78-92`). **Not yet run:**
-  it needs the project's dependencies, which require Python 3.12.
-- Confirm the downgrade SQL contains only `DROP INDEX`/`DROP TABLE` for the
-  four new Nexus tables (`public_document_approval`, `document_embedding_job`,
-  `document_chunk_embedding`, `embedding_call_log`) and their indexes, never an
-  extension or schema statement.
+All files are in `backend/alembic/drafts/`, which Alembic does not scan. The
+active head in the repository is `0020`. That says nothing about which revision
+any deployed database is at.
 
-## Execution plan (when approved)
+### 0021 — `0021_public_document_approval.py`
 
-1. Move the two drafts into `alembic/versions/` in a **local, uncommitted** branch
-   state; run the offline checks again.
-2. `alembic upgrade 0021` then verify, then `alembic upgrade 0022` then verify
-   (one revision at a time). Verification is read-only: the four tables exist in
-   `nexus`, constraints/indexes present, nothing created in `public`, extension
-   version unchanged.
-3. Run **only** the gated suite:
-   `NEXUS_ALLOW_EMBEDDING_DB_TESTS=1 pytest tests/integration/test_document_embedding_repositories.py`.
-   It exercises: one active approval per document and revocation; eligibility
-   facts through reclassification, supersession, archive and revocation; the
-   one-active-job-per-target index and retained history; claim/attempt/refund;
-   the guarded upsert (insert, no-op, in-place replace) and rejection of a
-   wrong-width vector; ledger totals with unknown costs.
-4. Decide, with the results, whether to keep the migrations applied (they are
-   additive and idle while `EMBEDDINGS_ENABLED=false`) or roll back.
+| Item | Content |
+|---|---|
+| Depends on | `0020` |
+| Purpose | Server-controlled allowlist of documents that may be embedded |
+| New objects | Table `nexus.public_document_approval`; index on `research_document_id`; partial unique index (one unrevoked approval per document) |
+| Modified objects | None. Adds a foreign key to `research_document` |
+| Constraints | Page-reference basis; two SHA-256 formats; lineage required for converted files; revocation fields set together; non-empty basis |
+| Runtime users | `approve_public_document`, eligibility checks |
+| Upgrade | Additive. Foreign-key creation briefly locks `research_document` against writes |
+| Downgrade | Drops the table and indexes. **Deletes all approval records** |
 
-## Rollback
+### 0022 — `0022_document_embeddings.py`
 
-- `alembic downgrade 0020` drops only the four new Nexus tables and their
-  indexes. It never touches the `vector` extension, the `nexus` schema, or any
-  existing table. Because no embedding data exists before a pilot run, the
-  downgrade loses nothing; after a pilot run it deletes the embeddings and the
-  allowlist rows (re-creatable, but record the audit_event rows first — they are
-  in an existing table and are not removed).
-- If a migration fails midway: Alembic runs each revision in a transaction on
-  PostgreSQL, so a failed revision leaves no partial objects; verify with the
-  read-only checks before retrying.
+| Item | Content |
+|---|---|
+| Depends on | `0021` |
+| Purpose | Job queue, vectors and call ledger |
+| New objects | `document_embedding_job`, `document_chunk_embedding` (`vector(1024)`), `embedding_call_log` and their indexes |
+| Modified objects | None. Foreign keys to `research_document`, `document_extraction`, `document_chunk`, `provenance` |
+| Constraints | Job status without `held`; error class; positive dimension and attempts; `vector_dims(embedding) = dimension`; fingerprint format; one active job per extraction, model and version |
+| Runtime users | Embedding service and worker (not sufficient on their own) |
+| Upgrade | Needs the `vector` extension reachable by unqualified name (section 5) |
+| Downgrade | Drops the three tables. **Deletes all vectors, jobs and the cost ledger** |
 
-## Schema ownership and coordination
+### 0023 — `0023_embedding_job_scheduling.py`
 
-- All objects live in `nexus`; ownership follows the existing migration role.
-- No change to `public`, to the other application's tables, or to extensions.
-- Do not run during the nightly discovery window (10 PM America/New_York) or
-  an active extraction run, to avoid contention on `document_extraction`.
+| Item | Content |
+|---|---|
+| Depends on | `0022` |
+| Purpose | Durable retry delays and operator holds |
+| New objects | Index `ix_document_embedding_job_provider_wide` |
+| Modified objects | `document_embedding_job` only: `retry_not_before`, `provider_wide`, `hold_reason`, `held_at`, `released_at`, `released_by`; status check replaced to allow `held`; active-job unique index replaced to include `held` |
+| Constraints | A held job has a reason; a delay only while `pending`; `provider_wide` only while `pending` or `held` |
+| Runtime users | Claim, stale recovery, hold and release |
+| Upgrade | Existing rows need no backfill. Lock duration is unverified |
+| Downgrade | **Aborts if any `held` job exists.** Otherwise **discards delay, hold and release history** |
 
-## What 10D.2 explicitly did not do
+## 3. Compatibility matrix
 
-No `alembic upgrade`, no `alembic` command of any kind, no `psql`, no SQL
-against Supabase, no test run against `DATABASE_URL`.
+Static expectations from reading the code. **Nothing here is runtime-verified.**
+
+| Component | 0020 | 0021 | 0022 | 0023 |
+|---|---|---|---|---|
+| Existing web API | works | works | works | works |
+| Approve / revoke document | fails | works | works | works |
+| Embedding worker | fails (after writing a start audit) | fails (same) | fails: missing columns | expected to work |
+| Held-job release | fails | fails | fails: missing columns | expected to work |
+| Embedding database tests (6) | refused by guard | refused by guard | refused by guard | expected to pass |
+| Draft migration unit tests | pass with drafts unpromoted, independent of any database ||||
+
+Requested-but-refused tests **fail**; they do not skip.
+
+## 4. Database isolation prerequisites
+
+**None of these is satisfied today.**
+
+1. An ADR-013 exception for a disposable database, and a new ADR recording it.
+   (CLAUDE.md forbids local PostgreSQL; ADR-013 places Nexus in a shared project.)
+2. Written approval of the specific target, its owner and its deletion date.
+3. Synthetic data only. No production copy.
+4. A restricted role for the tests. It needs the `nexus` tables and nothing
+   belonging to any other application. No migration currently grants anything.
+5. A **direct** connection. The guard refuses the shared pooler host and port
+   6543. Direct hosts may be reachable over IPv6 only: unverified.
+6. A marker on the target, set by its provisioner, for example
+   `COMMENT ON DATABASE <name> IS 'nexus-disposable:<16+ random characters>'`.
+   Whether the provisioning role may do this on Supabase is unverified. If it
+   cannot, the guard refuses and this mechanism needs a decision.
+7. Dedicated configuration in the process environment, never a `.env` file.
+   Synthetic example:
+
+```
+NEXUS_ALLOW_EMBEDDING_DB_TESTS=1
+NEXUS_EMBEDDING_TEST_DATABASE_URL=postgresql+psycopg://test_role:EXAMPLE@db.example-ref.supabase.co:5432/postgres?sslmode=require
+NEXUS_EMBEDDING_TEST_EXPECTED_HOST=db.example-ref.supabase.co
+NEXUS_EMBEDDING_TEST_EXPECTED_DATABASE=postgres
+NEXUS_EMBEDDING_TEST_CONFIRM_DISPOSABLE=disposable:db.example-ref.supabase.co/postgres
+NEXUS_EMBEDDING_TEST_MARKER=nexus-disposable:EXAMPLE_EXAMPLE_0001
+```
+
+**Guard behaviour** (`backend/tests/integration/embedding_db_guard.py`): without
+the opt-in the tests skip. With it, anything missing, ambiguous, mismatched or
+unverifiable fails before any write. There is no fallback to `DATABASE_URL`,
+`DIRECT_DATABASE_URL`, application settings or a `.env` file. After connecting it
+checks, read-only, the database name, the marker, that the recorded revision is
+exactly `0023`, and the tables, columns, constraints and indexes.
+
+**Limits.** The guard cannot prove a marked database is disposable. It cannot see
+application database settings that exist only in a `.env` file. A DNS alias to
+another server is caught only by the marker.
+
+**Other tests (updated in Phase 2A.2A.1).** The remaining integration tests and
+the database route tests no longer use `DATABASE_URL` or `.env`. They require the
+separate `NEXUS_ALLOW_DB_TESTS` / `NEXUS_TEST_*` contract described in
+`backend/tests/README.md`, which does not authorize the embedding tests (and vice
+versa). Granting it is its own decision.
+
+## 5. Preflight checklist (future, separately authorized)
+
+- [ ] Target identity confirmed from the database itself, not from a URL.
+- [ ] `nexus.alembic_version` on the target (the repository head is not evidence).
+      A new database needs `0001`–`0020` applied first; that is part of the approval.
+- [ ] Expected starting tables present; no object already uses a new name.
+- [ ] PostgreSQL version supports `gen_random_uuid()` and partial indexes.
+- [ ] `vector` installed: record version and **schema**. The drafts and runtime
+      SQL name `vector` without a schema, and the session search path is
+      `nexus,public`. Migration 0001 targets `public` but does not move an
+      existing extension. An extension in another schema would break 0022.
+- [ ] Pooled connections honour the search-path option (matters later, not for tests).
+- [ ] Migration role and test role privileges listed.
+- [ ] Existing data checked against the new constraints (expected: no rows).
+- [ ] Backup taken and a restore rehearsed, if the data matters at all.
+- [ ] No embedding worker running anywhere.
+- [ ] `DIRECT_DATABASE_URL` set explicitly to the target. Alembic **falls back to
+      `DATABASE_URL`** and reads `backend/.env`; run from a clean environment.
+
+## 6. Proposed upgrade sequence (not executed)
+
+`backend/alembic/env.py` runs all revisions of one invocation in **one**
+transaction, so apply one revision per invocation and check between them.
+
+The drafts are not discoverable. The proposed method is a temporary scripts
+directory **outside the repository** containing copies of `env.py`, `versions/`
+and the three drafts. This method is untested. Do not move the drafts in Git.
+
+1. Obtain all approvals in section 9.
+2. Establish and verify the isolated target.
+3. Complete section 5.
+4. Apply `0021`.
+5. Verify: table and both indexes in `nexus`; revision `0021`.
+6. Apply `0022`.
+7. Verify: three tables; vector column width 1024; revision `0022`.
+8. Apply `0023`.
+9. Verify: six columns, four checks, two replaced or new indexes; revision `0023`.
+10. Run only
+    `pytest tests/integration/test_document_embedding_repositories.py`
+    with the section 4 variables.
+11. Review the results before anyone considers enabling a worker.
+
+**Stop** after any revision if there is an error, an unexpected revision, any
+object outside `nexus` (other than pre-existing extensions), or a lock wait.
+
+**Repository promotion is separate.** Moving the drafts into `versions/` requires
+updating `test_embedding_migration_drafts.py` (drafts not discovered, head
+`0020`) and `test_embedding_scheduling_migration_draft.py` in the same change.
+
+## 7. Rollback and recovery
+
+Downgrades destroy data. They are not harmless or automatically reversible.
+
+| Step | What is lost or blocks |
+|---|---|
+| `0023` → `0022` | Delay, hold and release history. Refuses while a held job exists; resolve holds deliberately first |
+| `0022` → `0021` | All vectors, jobs and the cost ledger |
+| `0021` → `0020` | All approval records (their audit events remain) |
+
+- Stop every worker before any downgrade.
+- Code that maps 0023 columns cannot run against 0022: roll code back with it.
+- Where the data matters, restore from a verified backup or correct forward
+  instead of downgrading.
+- **Disposable testing:** delete the database when finished.
+- **Production:** no rollout is proposed. It would need its own plan.
+
+## 8. Embedding model and dimensionality
+
+The implementation depends on **1024** dimensions in: draft 0022
+(`EMBEDDING_DIMENSION`), `app/embeddings/dimensions.py`
+(`EMBEDDING_COLUMN_DIMENSION`), the `DocumentChunkEmbedding` column, the fake and
+OpenAI providers, and factory validation. A unit test ties the draft to the code.
+
+The current configuration is `openai` / `text-embedding-3-large` / 1024, approved
+in ADR-021's amendment for **local development only**. ADR-021 is **Proposed**.
+Model and width beyond local development are unresolved. A different width needs
+a new column or table and re-embedding.
+
+## 9. Decisions requested (none is approved)
+
+| # | Decision | Status |
+|---|---|---|
+| 1 | ADR-013 isolation exception | Pending |
+| 2 | Acceptance of ADR-021 | Pending |
+| 3 | Model and dimensions beyond local development | Pending |
+| 4 | Promotion of migrations 0021–0023 | Pending |
+| 5 | Disposable database: who provisions, owns and deletes it, and at what cost | Pending |
+| 6 | Permission model for migration and test roles | Pending |
+| 7 | Running the guarded database tests | Pending |
+| 8 | Production rollout | Pending |
+
+**Separate future dependency:** a durable provider cooldown (proposed revision
+`0024`) is needed before real-provider use. It is **not** part of this approval.
+The test guard accepts `0023` only, so adopting `0024` means reviewing it, adding
+it to `SUPPORTED_REVISIONS` and listing its required objects.
+
+**Known open code findings** that this packet does not resolve include: a
+superseded worker can overwrite newer job state; a database error can mark a job
+failed; the worker has no schema check of its own.
+
+## 10. Documentation consistency
+
+| Reference | State |
+|---|---|
+| `embedding_db_guard.py` and the database test docstring | Updated to require 0023 |
+| `10D2-migration-review-and-approval-packets-2026-11-02.md` (0021, 0022) | Historical; supersession notice added |
+| `10D2-offline-sql-0020-to-0022-…sql` | Covers `0020`→`0022` only. No rendered SQL exists for 0023 |
+| `10D2-addendum-…`, ADR-021 amendment | Historical records; unchanged |
+| `backend/alembic/drafts/README.md` | Its first table lists 0021 and 0022; its later section covers 0023. Unchanged |
+| `backend/tests/unit/test_embedding_migration_drafts.py` | Guards 0021 and 0022; the 0023 test is separate. Unchanged |

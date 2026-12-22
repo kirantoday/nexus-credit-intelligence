@@ -1,5 +1,11 @@
 # Milestone 10D.2 — Migration review and approval packets (2026-11-02)
 
+> **Superseded for migration scope (Phase 2A.2A).** This dated record covers 0021
+> and 0022 only. 0022 is **not** sufficient for the current code, which needs
+> 0023. No approval recorded or requested here extends to 0023. The current
+> proposal is `10D-database-approval-plan.md` (draft, pending approval). The text
+> below is unchanged.
+
 Status: **proposal / review only.** Nothing here authorizes a database
 connection, migration, integration run, paid API call, commit, push or
 deploy. Companion file:
