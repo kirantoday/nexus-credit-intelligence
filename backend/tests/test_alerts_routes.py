@@ -16,16 +16,19 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-import pytest
 from fastapi.testclient import TestClient
 
-# Every route here queries the database, so it is gated (backend/tests/README.md).
-pytestmark = pytest.mark.requires_database
+from app.models.alert import AlertEvent
+from tests.route_isolation import OfflineSession
+
+# These run offline against a strict session substitute (backend/tests/README.md).
 
 _UNKNOWN_ALERT_ID = str(uuid4())
 
 
-def test_acknowledge_accepts_the_frontend_s_request_body_shape(client: TestClient) -> None:
+def test_acknowledge_accepts_the_frontend_s_request_body_shape(
+    client: TestClient, offline_db: OfflineSession
+) -> None:
     """Live-caught Milestone 9 production regression: `acknowledge_alert`'s
     single un-embedded `Body()` parameter expected the raw request body to
     *be* the `acted_by` string directly, but the frontend (and
@@ -35,20 +38,26 @@ def test_acknowledge_accepts_the_frontend_s_request_body_shape(client: TestClien
     layer. Fixed with `Body(embed=True)`. A 404 here (not 422) proves the
     body was accepted and the request reached the "does this alert exist"
     check."""
+    offline_db.expect_missing(AlertEvent, _UNKNOWN_ALERT_ID)
     response = client.post(
         f"/api/alerts/{_UNKNOWN_ALERT_ID}/acknowledge",
         json={"acted_by": None},
     )
     assert response.status_code == 404
+    assert response.json() == {"detail": f"alert_event {_UNKNOWN_ALERT_ID} not found"}
 
 
-def test_dismiss_accepts_the_frontend_s_request_body_shape(client: TestClient) -> None:
+def test_dismiss_accepts_the_frontend_s_request_body_shape(
+    client: TestClient, offline_db: OfflineSession
+) -> None:
     """`dismiss_alert` already has two `Body()` parameters, which FastAPI
     auto-embeds under their own keys — this test locks that behavior in
     so a future refactor can't silently reintroduce the acknowledge bug
     here too."""
+    offline_db.expect_missing(AlertEvent, _UNKNOWN_ALERT_ID)
     response = client.post(
         f"/api/alerts/{_UNKNOWN_ALERT_ID}/dismiss",
         json={"acted_by": None, "reason": None},
     )
     assert response.status_code == 404
+    assert response.json() == {"detail": f"alert_event {_UNKNOWN_ALERT_ID} not found"}

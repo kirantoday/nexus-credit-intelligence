@@ -369,11 +369,40 @@ def test_an_attempt_during_collection_stops_the_run() -> None:
         root.pytest_collection_finish(SimpleNamespace())  # type: ignore[arg-type]
 
 
-def test_every_route_test_file_declares_that_it_needs_a_database() -> None:
-    files = sorted(TESTS.glob("test_*_routes.py"))
-    assert files
-    for path in files:
-        assert "pytestmark = pytest.mark.requires_database" in path.read_text(encoding="utf-8")
+# Route tests that assert what a real query returns. Changing this list is a
+# decision about database coverage, not a way to make a test pass.
+_DATABASE_ROUTE_TESTS = {
+    "test_document_extraction_routes.py::"
+    "test_list_extractions_for_unknown_document_returns_empty_list",
+    "test_research_documents_routes.py::test_list_documents_returns_200_with_summary_fields",
+    "test_research_notes_routes.py::"
+    "test_list_notes_without_issuer_id_returns_200_with_issuer_fields",
+    "test_research_notes_routes.py::test_list_notes_with_issuer_id_scopes_results",
+    "test_research_notes_routes.py::test_list_notes_with_unknown_issuer_id_returns_empty_list",
+    "test_search_routes.py::test_search_returns_200_with_expected_shape",
+    "test_search_routes.py::test_search_group_entity_types_are_within_the_approved_set",
+}
+
+
+def test_every_route_test_is_either_gated_or_isolated_and_never_both() -> None:
+    gated: set[str] = set()
+    total = 0
+    for path in sorted(TESTS.glob("test_*_routes.py")):
+        source = path.read_text(encoding="utf-8")
+        assert "pytestmark" not in source  # gates are per test, and visible there
+        for node in ast.parse(source).body:
+            if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+                continue
+            total += 1
+            marked = any(
+                "requires_database" in ast.unparse(decorator) for decorator in node.decorator_list
+            )
+            isolated = "offline_db" in [argument.arg for argument in node.args.args]
+            assert marked != isolated, f"{path.name}::{node.name}"
+            if marked:
+                gated.add(f"{path.name}::{node.name}")
+    assert gated == _DATABASE_ROUTE_TESTS
+    assert total == 27  # none of the historical tests has disappeared
 
 
 def test_the_application_has_no_background_tasks_or_startup_work_to_isolate() -> None:

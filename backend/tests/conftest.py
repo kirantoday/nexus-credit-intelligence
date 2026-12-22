@@ -15,6 +15,11 @@ isolation.install()
 import app.models  # noqa: E402, F401
 from tests import database_guard  # noqa: E402
 from tests.integration import embedding_db_guard  # noqa: E402
+from tests.route_isolation import (  # noqa: E402
+    OfflineSession,
+    UnusableStorage,
+    dependency_override,
+)
 
 _DATABASE_MARKER = "requires_database"
 
@@ -36,8 +41,8 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
     gated = [r for r in terminalreporter.stats.get("skipped", []) if "_routes.py" in r.nodeid]
     if gated:
         terminalreporter.write_line(
-            f"NOTE: {len(gated)} database route test(s) were GATED, not passed. Their "
-            "historical failures are unresolved (Phase 2A.3).",
+            f"NOTE: {len(gated)} database route test(s) were GATED, not passed. They assert "
+            "what a real query returns and need an authorized disposable database.",
             yellow=True,
         )
 
@@ -107,6 +112,34 @@ def _isolated_application(request: pytest.FixtureRequest) -> Iterator[None]:
     found = isolation.take_violations()
     if found:
         pytest.fail("unauthorized live access was attempted: " + "; ".join(found), pytrace=False)
+
+
+@pytest.fixture
+def offline_db() -> Iterator[OfflineSession]:
+    """Replaces `get_db` with a strict substitute for one test; it must declare
+    every lookup the route is expected to make."""
+    from app.db.session import get_db
+    from app.main import app
+
+    session = OfflineSession()
+
+    def substitute() -> Iterator[OfflineSession]:
+        yield session
+
+    with dependency_override(app, get_db, substitute):
+        yield session
+    session.verify()
+
+
+@pytest.fixture
+def unused_storage() -> Iterator[None]:
+    """For routes that resolve the storage client before rejecting a request:
+    any actual use fails the test."""
+    from app.api.routes.research_documents import _get_storage_client
+    from app.main import app
+
+    with dependency_override(app, _get_storage_client, UnusableStorage):
+        yield
 
 
 @pytest.fixture

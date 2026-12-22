@@ -90,15 +90,20 @@ a database and a provider needs both authorizations.
 - **Offline:** use fakes and `httpx.MockTransport`. An incomplete mock fails.
 - **Database:** request `db_session`. Never build an engine or call `get_settings()`
   for a URL.
-- **Route:** `get_db` is always replaced. A route test that needs a database adds
-  `pytestmark = pytest.mark.requires_database`; without it any query fails.
+- **Route:** `get_db` is always replaced, so an undeclared query fails. Offline,
+  request `offline_db` and declare each lookup (`expect_missing`, `expect_query`);
+  add `unused_storage` where the storage client is resolved but must not be used.
+  A test that asserts what a real query returns is marked
+  `@pytest.mark.requires_database` instead, per test.
 - **Live provider:** request the provider's fixture from
   `tests/integration/conftest.py`, or add one that uses `live_provider(...)` and
   list its hosts in `PROVIDER_HOSTS`.
 
-## Gated route tests
+## Route tests
 
-27 route tests failed before this contract because no database was configured.
-They are now **skipped, not fixed**, and each run says so. Their remediation is a
-separate task (Phase 2A.3). CI, which sets no database, now reports them as
-skipped instead of failing.
+Of 27 route tests that once failed with no database, 20 now run offline against
+`tests/route_isolation.py` and 7 stay gated because they assert what a real query
+returns. The gated names are listed in `tests/unit/test_test_isolation.py`.
+`tests/test_route_contracts.py` checks parameter forwarding and serialization for
+those routes on synthetic rows; it says nothing about query correctness. CI sets
+no database, so it reports the 7 as skipped.

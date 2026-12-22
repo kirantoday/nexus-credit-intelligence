@@ -12,10 +12,13 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-# Every route here queries the database, so it is gated (backend/tests/README.md).
-pytestmark = pytest.mark.requires_database
+from tests.route_isolation import OfflineSession, error_locations
+
+# Tests marked `requires_database` assert what a real query returns and stay gated;
+# the rest run offline against a strict session substitute (backend/tests/README.md).
 
 
+@pytest.mark.requires_database
 def test_search_returns_200_with_expected_shape(client: TestClient) -> None:
     response = client.get("/api/search", params={"q": "Trinseo", "limit": 5})
     assert response.status_code == 200
@@ -26,7 +29,9 @@ def test_search_returns_200_with_expected_shape(client: TestClient) -> None:
     assert isinstance(body["groups"], list)
 
 
-def test_search_empty_query_returns_empty_result_shape(client: TestClient) -> None:
+def test_search_empty_query_returns_empty_result_shape(
+    client: TestClient, offline_db: OfflineSession
+) -> None:
     response = client.get("/api/search", params={"q": ""})
     assert response.status_code == 200
     body = response.json()
@@ -34,7 +39,9 @@ def test_search_empty_query_returns_empty_result_shape(client: TestClient) -> No
     assert body["groups"] == []
 
 
-def test_search_missing_q_param_defaults_to_empty(client: TestClient) -> None:
+def test_search_missing_q_param_defaults_to_empty(
+    client: TestClient, offline_db: OfflineSession
+) -> None:
     """`q` has a default, so a request with no query param at all must not
     422 — it should behave like an empty search."""
     response = client.get("/api/search")
@@ -42,11 +49,15 @@ def test_search_missing_q_param_defaults_to_empty(client: TestClient) -> None:
     assert response.json()["groups"] == []
 
 
-def test_search_limit_out_of_range_is_rejected(client: TestClient) -> None:
+def test_search_limit_out_of_range_is_rejected(
+    client: TestClient, offline_db: OfflineSession
+) -> None:
     response = client.get("/api/search", params={"q": "Trinseo", "limit": 100})
     assert response.status_code == 422
+    assert error_locations(response) == {("query", "limit")}
 
 
+@pytest.mark.requires_database
 def test_search_group_entity_types_are_within_the_approved_set(client: TestClient) -> None:
     """Locks in the exclusions from the architecture review: no group in a
     real response may ever be research_evidence, research_note_version,
