@@ -30,6 +30,8 @@ class EmbeddingRunBudget:
     tokens_used: int = field(default=0, init=False)
     cost_used_usd: float = field(default=0.0, init=False)
     requests_made: int = field(default=0, init=False)
+    # The part of `tokens_used` that is Nexus's estimate, not a vendor count.
+    unconfirmed_tokens: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         if self.max_tokens <= 0:
@@ -51,8 +53,12 @@ class EmbeddingRunBudget:
                 return BudgetDecision(False, "cost_budget_exhausted")
         return BudgetDecision(True, "ok")
 
-    def record(self, *, tokens: int, cost_usd: float | None) -> None:
+    def record(self, *, tokens: int, cost_usd: float | None, estimated: bool = False) -> None:
+        """Counts one request. In memory, for this run only: nothing here
+        survives a restart or is shared with another worker."""
         self.requests_made += 1
         self.tokens_used += tokens
+        if estimated:
+            self.unconfirmed_tokens += tokens
         if cost_usd is not None:
             self.cost_used_usd += cost_usd

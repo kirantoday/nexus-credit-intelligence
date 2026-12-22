@@ -24,11 +24,21 @@ from __future__ import annotations
 import logging
 import random
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
+from sqlalchemy.exc import (
+    DataError,
+    DisconnectionError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    PendingRollbackError,
+    SQLAlchemyError,
+)
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from app.core.types import (
@@ -50,6 +60,7 @@ from app.domain.provenance import (
 from app.embeddings.base import EmbeddingProvider
 from app.embeddings.budget import EmbeddingRunBudget
 from app.embeddings.dimensions import EmbeddingModelSpec
+from app.embeddings.errors import EmbeddingStoreError, WorkerSchemaError
 from app.embeddings.fingerprint import EMBEDDING_INPUT_TEMPLATE_VERSION, build_embedding_input
 from app.embeddings.processor import (
     ChunkToEmbed,
@@ -70,6 +81,7 @@ from app.repositories import (
     document_embedding_job_repository,
     document_extraction_repository,
     embedding_call_log_repository,
+    embedding_schema_repository,
     provenance_repository,
     public_document_approval_repository,
     research_document_repository,
@@ -77,11 +89,14 @@ from app.repositories import (
 from app.retrieval.eligibility import (
     PUBLIC_ALLOWLIST_SCOPE,
     EligibilityDecision,
+    EligibilityFacts,
     EligibilityReason,
     RetrievalScope,
 )
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 _ENTITY_TABLE = "document_embedding_job"
 _WORKER_RUN_TABLE = "embedding_worker_run"
@@ -241,6 +256,83 @@ def enqueue_embedding(
     return job
 
 
+def _rollback_quietly(db: Session) -> None:
+    """Cleanup after a failure must not replace the failure being reported."""
+    try:
+        db.rollback()
+    except Exception as exc:  # noqa: BLE001 - only the type name is logged
+        logger.warning("rollback failed (%s)", type(exc).__name__)
+
+
+def _store_error(exc: Exception, *, committing: bool) -> EmbeddingStoreError:
+    """Categorizes by exception type and SQLSTATE, never by message text. A
+    failed `commit` that is not a rejection leaves the outcome unknown."""
+    sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+    if isinstance(exc, IntegrityError | DataError):
+        return EmbeddingStoreError("constraint_violation")
+    if sqlstate in ("40001", "40P01"):
+        return EmbeddingStoreError("transaction_conflict")
+    if committing:
+        return EmbeddingStoreError("commit_outcome_unknown")
+    unavailable = (
+        OperationalError,
+        InterfaceError,
+        DisconnectionError,
+        PoolTimeoutError,
+        PendingRollbackError,
+    )
+    if isinstance(exc, unavailable) or getattr(exc, "connection_invalidated", False):
+        return EmbeddingStoreError("database_unavailable")
+    return EmbeddingStoreError("database_error")
+
+
+def _database_step(db: Session, work: Callable[[], _T], *, commit: bool = False) -> _T:
+    """Runs `work`, then commits if asked. Any failure rolls back; database
+    exceptions become `EmbeddingStoreError`, others propagate unchanged."""
+    try:
+        value = work()
+    except SQLAlchemyError as exc:
+        _rollback_quietly(db)
+        raise _store_error(exc, committing=False) from None
+    except Exception:
+        _rollback_quietly(db)
+        raise
+    if commit:
+        try:
+            db.commit()
+        except Exception as exc:  # noqa: BLE001 - only the category is kept
+            _rollback_quietly(db)
+            raise _store_error(exc, committing=True) from None
+    return value
+
+
+def verify_worker_schema(db: Session) -> None:
+    """Run before any processing write or provider request. Read-only; raises
+    `WorkerSchemaError` with object names only, never a driver message."""
+    try:
+        problems = embedding_schema_repository.find_schema_problems(db)
+    except SQLAlchemyError as exc:
+        if getattr(getattr(exc, "orig", None), "sqlstate", None) == "42501":
+            category = "insufficient_permissions"
+        elif isinstance(exc, OperationalError | InterfaceError):
+            category = "database_unavailable"
+        else:
+            category = "inspection_failed"
+        raise WorkerSchemaError(category) from None
+    except Exception:  # noqa: BLE001 - a defect in the check still fails closed
+        raise WorkerSchemaError("unexpected_preflight_error") from None
+    finally:
+        _rollback_quietly(db)
+    if problems:
+        kinds = {problem.kind for problem in problems}
+        category = (
+            "missing_capability"
+            if "missing" in kinds
+            else "insufficient_permissions" if "permission" in kinds else "incompatible_capability"
+        )
+        raise WorkerSchemaError(category, tuple(problem.name for problem in problems))
+
+
 def record_worker_started(
     db: Session,
     *,
@@ -320,15 +412,18 @@ def reclaim_stale_jobs(
     now = clock()
     stale_after = now - timedelta(seconds=stale_after_seconds)
     delay = plan_transient_retry(1, now=now, jitter=jitter)
-    recovered = document_embedding_job_repository.reclaim_stale_processing(
+    recovered = _database_step(
         db,
-        provider=spec.provider,
-        model=spec.model_id,
-        stale_after=stale_after,
-        max_attempts=max_attempts,
-        retry_not_before=delay.not_before,
+        lambda: document_embedding_job_repository.reclaim_stale_processing(
+            db,
+            provider=spec.provider,
+            model=spec.model_id,
+            stale_after=stale_after,
+            max_attempts=max_attempts,
+            retry_not_before=delay.not_before,
+        ),
+        commit=True,
     )
-    db.commit()
     if recovered:
         logger.warning(
             "reclaim_stale_jobs: recovered %d stale processing embedding job(s): %s",
@@ -400,17 +495,31 @@ class SqlJobStore:
         # is nothing to lose, and the facts and chunks are plain domain values
         # that cannot lazily reload. The worker lock uses its own connection.
         _require_no_pending_changes(self._db)  # outside `try`: no rollback then
-        try:
-            facts = public_document_approval_repository.load_eligibility_facts(
+
+        def read() -> EligibilityFacts:
+            # A claim already known to be lost must not pay for a request.
+            document_embedding_job_repository.verify_claim(
+                self._db, job.job_id, claim_token=job.claim_token
+            )
+            return public_document_approval_repository.load_eligibility_facts(
                 self._db,
                 research_document_id=job.research_document_id,
                 document_extraction_id=job.document_extraction_id,
             )
+
+        try:
+            facts = _database_step(self._db, read)
             return self._scope.evaluate(facts)
         finally:
-            self._db.rollback()
+            _rollback_quietly(self._db)
 
     def list_chunks(self, job: JobContext) -> list[ChunkToEmbed]:
+        chunks = _database_step(
+            self._db,
+            lambda: document_chunk_repository.list_for_extraction(
+                self._db, job.document_extraction_id
+            ),
+        )
         return [
             ChunkToEmbed(
                 chunk_id=chunk.id,
@@ -418,19 +527,20 @@ class SqlJobStore:
                 section_path=chunk.section_path,
                 content=chunk.content,
             )
-            for chunk in document_chunk_repository.list_for_extraction(
-                self._db, job.document_extraction_id
-            )
+            for chunk in chunks
         ]
 
     def existing_fingerprints(
         self, job: JobContext, spec: EmbeddingModelSpec
     ) -> dict[uuid.UUID, str]:
-        return document_chunk_embedding_repository.get_fingerprints_for_extraction(
+        return _database_step(
             self._db,
-            document_extraction_id=job.document_extraction_id,
-            model=spec.model_id,
-            version=spec.model_version,
+            lambda: document_chunk_embedding_repository.get_fingerprints_for_extraction(
+                self._db,
+                document_extraction_id=job.document_extraction_id,
+                model=spec.model_id,
+                version=spec.model_version,
+            ),
         )
 
     def record_call(
@@ -446,8 +556,9 @@ class SqlJobStore:
         success: bool,
         error_classification: str | None,
     ) -> None:
-        try:
-            embedding_call_log_repository.create_call_log(
+        _database_step(
+            self._db,
+            lambda: embedding_call_log_repository.create_call_log(
                 self._db,
                 EmbeddingCallLogCreate(
                     job_id=job.job_id,
@@ -463,16 +574,19 @@ class SqlJobStore:
                     retry_count=max(0, job.attempt_count - 1),
                     error_classification=error_classification,
                 ),
-            )
-            self._db.commit()
-        except Exception:
-            self._db.rollback()
-            raise
+            ),
+            commit=True,
+        )
 
     def persist_batch(
         self, job: JobContext, spec: EmbeddingModelSpec, items: Sequence[PersistItem]
     ) -> PersistCounts:
-        try:
+        def write() -> document_chunk_embedding_repository.UpsertCounts:
+            # First: a superseded claim must write nothing, and the row lock
+            # keeps recovery away until the vectors commit.
+            document_embedding_job_repository.lock_owned_job(
+                self._db, job.job_id, claim_token=job.claim_token
+            )
             provenance_id = self._ensure_job_provenance(job, spec)
             counts = document_chunk_embedding_repository.upsert_batch(
                 self._db,
@@ -491,22 +605,25 @@ class SqlJobStore:
                 ],
             )
             document_embedding_job_repository.add_progress(
-                self._db, job.job_id, embedded=counts.inserted, replaced=counts.replaced
+                self._db,
+                job.job_id,
+                claim_token=job.claim_token,
+                embedded=counts.inserted,
+                replaced=counts.replaced,
             )
-            self._db.commit()
-        except Exception:
-            self._db.rollback()
-            raise
+            return counts
+
+        counts = _database_step(self._db, write, commit=True)
         return PersistCounts(
             inserted=counts.inserted, replaced=counts.replaced, unchanged=counts.unchanged
         )
 
     def mark_completed(self, job: JobContext, *, chunk_total: int) -> None:
-        self._db.rollback()
-        document_embedding_job_repository.mark_completed(
-            self._db, job.job_id, chunk_total=chunk_total
+        self._transition(
+            lambda: document_embedding_job_repository.mark_completed(
+                self._db, job.job_id, claim_token=job.claim_token, chunk_total=chunk_total
+            )
         )
-        self._db.commit()
 
     def requeue(
         self,
@@ -519,18 +636,19 @@ class SqlJobStore:
         retry_not_before: datetime | None = None,
         provider_wide: bool = False,
     ) -> None:
-        self._db.rollback()
-        document_embedding_job_repository.requeue_pending(
-            self._db,
-            job.job_id,
-            error_classification=error_classification,
-            error_message=error_message,
-            note=note,
-            refund_attempt=refund_attempt,
-            retry_not_before=retry_not_before,
-            provider_wide=provider_wide,
+        self._transition(
+            lambda: document_embedding_job_repository.requeue_pending(
+                self._db,
+                job.job_id,
+                claim_token=job.claim_token,
+                error_classification=error_classification,
+                error_message=error_message,
+                note=note,
+                refund_attempt=refund_attempt,
+                retry_not_before=retry_not_before,
+                provider_wide=provider_wide,
+            )
         )
-        self._db.commit()
 
     def hold(
         self,
@@ -544,11 +662,12 @@ class SqlJobStore:
     ) -> None:
         """The hold and its audit event commit together. Reason code only:
         no provider response text is stored or audited."""
-        self._db.rollback()
-        try:
+
+        def write() -> None:
             held = document_embedding_job_repository.hold_job(
                 self._db,
                 job.job_id,
+                claim_token=job.claim_token,
                 reason=reason,
                 provider_wide=provider_wide,
                 error_classification=error_classification,
@@ -573,27 +692,33 @@ class SqlJobStore:
                     },
                 ),
             )
-            self._db.commit()
-        except Exception:
-            self._db.rollback()
-            raise
+
+        self._transition(write)
 
     def mark_failed(
         self, job: JobContext, *, error_classification: str, error_message: str
     ) -> None:
-        self._db.rollback()
-        document_embedding_job_repository.mark_failed(
-            self._db,
-            job.job_id,
-            error_classification=error_classification,
-            error_message=error_message,
+        self._transition(
+            lambda: document_embedding_job_repository.mark_failed(
+                self._db,
+                job.job_id,
+                claim_token=job.claim_token,
+                error_classification=error_classification,
+                error_message=error_message,
+            )
         )
-        self._db.commit()
 
     def mark_blocked(self, job: JobContext, *, reason: str) -> None:
-        self._db.rollback()
-        document_embedding_job_repository.mark_blocked(self._db, job.job_id, reason=reason)
-        self._db.commit()
+        self._transition(
+            lambda: document_embedding_job_repository.mark_blocked(
+                self._db, job.job_id, claim_token=job.claim_token, reason=reason
+            )
+        )
+
+    def _transition(self, mutate: Callable[[], object]) -> None:
+        """One job state change in its own transaction."""
+        _database_step(self._db, self._db.rollback)
+        _database_step(self._db, mutate, commit=True)
 
     def _ensure_job_provenance(self, job: JobContext, spec: EmbeddingModelSpec) -> uuid.UUID:
         """One `provenance` record per job (ADR-021), using the same
@@ -668,19 +793,25 @@ def process_next_job(
     if db.in_transaction():
         raise SessionOwnershipError("the session already holds an uncommitted transaction")
     _require_no_pending_changes(db)
-    claimed = document_embedding_job_repository.claim_next_pending(
+    claimed = _database_step(
         db,
-        provider=spec.provider,
-        model=spec.model_id,
-        model_version=spec.model_version,
-        now=config.clock(),
+        lambda: document_embedding_job_repository.claim_next_pending(
+            db,
+            provider=spec.provider,
+            model=spec.model_id,
+            model_version=spec.model_version,
+            now=config.clock(),
+        ),
+        commit=True,
     )
     if claimed is None:
-        db.commit()
         return None
-    db.commit()
 
-    document = research_document_repository.get_document(db, claimed.research_document_id)
+    document = _database_step(
+        db,
+        lambda: research_document_repository.get_document(db, claimed.research_document_id),
+    )
+    assert claimed.status_note is not None  # the claim token, set by the claim
     store = SqlJobStore(db, scope=scope)
     context = JobContext(
         job_id=claimed.id,
@@ -690,15 +821,18 @@ def process_next_job(
         # inside the processor (DOCUMENT_NOT_FOUND -> blocked), not here.
         document_title=document.title if document is not None else "",
         attempt_count=claimed.attempt_count,
+        claim_token=claimed.status_note,
     )
     result = run_job(
         context, store=store, provider=provider, spec=spec, budget=budget, config=config
     )
+    if result.outcome is JobOutcome.SUPERSEDED:
+        logger.warning("embedding job %s: another claim owns it; nothing was saved", claimed.id)
     if result.outcome is JobOutcome.UNRECORDED:
         logger.error(
-            "embedding job %s: %s could not be recorded (%s); the job was not updated",
+            "embedding job %s: %s; its state could not be saved (%s)",
             claimed.id,
-            result.provider_error,
+            result.provider_error or "database failure",
             result.recording_error,
         )
     logger.info(

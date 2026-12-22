@@ -152,6 +152,8 @@ class _QueueService:
     def policy_observation(self, *_: Any, **__: Any) -> None:
         return None
 
+    def verify_worker_schema(self, *_: Any) -> None: ...
+
     def record_worker_started(self, *_: Any, **__: Any) -> None: ...
 
     def reclaim_stale_jobs(self, *_: Any, **__: Any) -> list[Any]:
@@ -240,6 +242,7 @@ def _recover(monkeypatch: pytest.MonkeyPatch, rows: list[JobModel], provider_nam
         return original(db, clock=lambda: NOW, jitter=lambda: 0.0, **kwargs)
 
     monkeypatch.setattr(svc, "reclaim_stale_jobs", at_fixed_time)
+    monkeypatch.setattr(svc.embedding_schema_repository, "find_schema_problems", lambda _db: [])
     monkeypatch.setattr(svc.audit_repository, "create_event", lambda *_a, **_k: None)
     monkeypatch.setattr(
         svc.document_embedding_job_repository, "claim_next_pending", lambda *_a, **_k: None
@@ -382,8 +385,15 @@ def _sql_store(
     )
     monkeypatch.setattr(svc.document_chunk_embedding_repository, "upsert_batch", upsert)
     monkeypatch.setattr(svc.embedding_call_log_repository, "create_call_log", write)
-    for name in ("add_progress", "mark_completed", "mark_failed", "requeue_pending"):
+    for name in (
+        "lock_owned_job",
+        "add_progress",
+        "mark_completed",
+        "mark_failed",
+        "requeue_pending",
+    ):
         monkeypatch.setattr(jobs, name, write)
+    monkeypatch.setattr(jobs, "verify_claim", read(None))
     monkeypatch.setattr(svc.SqlJobStore, "_ensure_job_provenance", lambda *_: uuid.uuid4())
     scope = SimpleNamespace(name="test", evaluate=lambda _facts: decision)
     return svc.SqlJobStore(db, scope=scope)  # type: ignore[arg-type]
@@ -667,6 +677,9 @@ def test_direct_eligibility_checks_cannot_see_already_flushed_work(
     monkeypatch.setattr(
         svc.public_document_approval_repository, "load_eligibility_facts", lambda *_a, **_k: None
     )
+    monkeypatch.setattr(
+        svc.document_embedding_job_repository, "verify_claim", lambda *_a, **_k: None
+    )
     store.check_eligibility(make_job())
     assert db.log == ["rollback"]
 
@@ -684,6 +697,7 @@ def test_a_normal_multi_job_run_leaves_the_session_clean_between_jobs(
             research_document_id=uuid.uuid4(),
             document_extraction_id=uuid.uuid4(),
             attempt_count=1,
+            status_note="claim:synthetic",
         )
         for _ in range(2)
     ]
@@ -701,6 +715,7 @@ def test_a_normal_multi_job_run_leaves_the_session_clean_between_jobs(
         return []
 
     repo = svc.document_embedding_job_repository
+    monkeypatch.setattr(svc.embedding_schema_repository, "find_schema_problems", lambda _db: [])
     monkeypatch.setattr(repo, "claim_next_pending", claim)
     monkeypatch.setattr(repo, "reclaim_stale_processing", reclaim)
     monkeypatch.setattr(svc.research_document_repository, "get_document", get_document)

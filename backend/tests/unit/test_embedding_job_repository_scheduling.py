@@ -22,6 +22,7 @@ from app.models.document_embedding_job import DocumentEmbeddingJob as JobModel
 from app.repositories import document_embedding_job_repository as repo
 
 NOW = datetime(2026, 11, 2, 12, 0, 0, tzinfo=UTC)
+CLAIM = "claim:synthetic"
 
 
 def _row(**overrides: Any) -> JobModel:
@@ -162,12 +163,13 @@ def test_the_claim_sql_never_matches_held_or_processing_rows() -> None:
 
 
 def test_requeue_stores_a_utc_delay_and_provider_scope_only_with_a_time() -> None:
-    row = _row(status="processing", attempt_count=2)
+    row = _row(status="processing", attempt_count=2, status_note=CLAIM)
     db = FakeSession(rows=[row])
     later = NOW + timedelta(seconds=90)
     job = repo.requeue_pending(
         db,  # type: ignore[arg-type]
         row.id,
+        claim_token=CLAIM,
         error_classification="transient",
         error_message="x",
         note="n",
@@ -180,6 +182,7 @@ def test_requeue_stores_a_utc_delay_and_provider_scope_only_with_a_time() -> Non
     again = repo.requeue_pending(
         db,  # type: ignore[arg-type]
         row.id,
+        claim_token=CLAIM,
         error_classification=None,
         error_message=None,
         note="budget_stop",
@@ -196,6 +199,7 @@ def test_requeue_rejects_a_naive_time() -> None:
         repo.requeue_pending(
             FakeSession(rows=[row]),  # type: ignore[arg-type]
             row.id,
+            claim_token=CLAIM,
             error_classification=None,
             error_message=None,
             note="n",
@@ -249,6 +253,7 @@ def test_hold_makes_a_non_claimable_job_and_records_evidence() -> None:
     job = repo.hold_job(
         db,  # type: ignore[arg-type]
         row.id,
+        claim_token=CLAIM,
         reason="provider_credentials_or_quota",
         provider_wide=True,
         error_classification="deterministic",
@@ -305,7 +310,7 @@ def test_terminal_transitions_clear_any_pending_schedule() -> None:
         (repo.mark_blocked, {"reason": "archived"}),
     ):
         row = _row(status="processing", retry_not_before=None, provider_wide=True)
-        job = transition(FakeSession(rows=[row]), row.id, **kwargs)  # type: ignore[arg-type]
+        job = transition(FakeSession(rows=[row]), row.id, claim_token=CLAIM, **kwargs)  # type: ignore[arg-type]
         assert job.retry_not_before is None and job.provider_wide is False
 
 

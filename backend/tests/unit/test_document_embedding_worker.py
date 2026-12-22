@@ -56,6 +56,8 @@ class _FakeService:
         self.worker_started: list[dict[str, Any]] = []
         self.audit_error: Exception | None = None
 
+    def verify_worker_schema(self, db: Any) -> None: ...
+
     def reclaim_stale_jobs(self, db: Any, **_: Any) -> list[Any]:
         self.reclaims += 1
         return []

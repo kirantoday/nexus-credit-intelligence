@@ -10,20 +10,33 @@ service, schedule, or deployment is a separate approval. Each invocation:
 
 1. Refuses to run unless `EMBEDDINGS_ENABLED` is true (default false), the
    model/dimension contract is satisfied, and an **explicit token budget**
-   was passed. A cost ceiling is accepted only when the model's price is
-   known, because an unenforceable ceiling is not a ceiling.
+   was passed. A cost limit is accepted only when the model's price is known.
+   Both limits admit requests on a character-based estimate: they are not
+   strict ceilings, cover one run only and are forgotten on restart.
 2. For a real provider, takes the **exclusive worker lock** (one active worker
    per provider/model; see `app.embeddings.worker_lock`). A second worker exits
    with status 3 without any provider request. The fake provider (local/test
    only) needs no lock.
-3. Writes and **commits** the `embedding_worker_started` audit event before any
+3. Checks, read-only, that the database has the tables, columns, constraints
+   and indexes the worker depends on; if not, or if it cannot tell, it exits
+   having changed and sent nothing. Nothing is migrated or repaired.
+4. Writes and **commits** the `embedding_worker_started` audit event before any
    claim or provider request; if that fails, nothing is sent.
-4. Reclaims any `processing` job stuck past the stale threshold (delayed by
+5. Reclaims any `processing` job stuck past the stale threshold (delayed by
    backoff; at-least-once, so a duplicate request is possible).
-5. Claims and processes at most `--max-jobs` *due* jobs (default 1), stopping
+6. Claims and processes at most `--max-jobs` *due* jobs (default 1), stopping
    early when credentials, quota, configuration, a long vendor delay or a rate
    limit make continuing pointless. Such conditions put the job on an
    **operator hold**; release it with `release_held_embedding_job`.
+
+**Rollout:** workers from before claim tokens ignore them. Stop every older
+worker before starting this one, including when rolling back: the two must never
+run together. A `processing` job left by an older worker has no token and is
+only ever handled by stale recovery.
+
+A database failure ends the run at once: nothing is sent again and a claimed
+job is left for stale recovery. A job that another claim has taken over is left
+untouched.
 
 This worker never imports or calls the extraction worker, and extraction
 success never depends on it.
@@ -55,8 +68,11 @@ _CONFIGURATION_STOP_NOTES = frozenset(
     {
         "provider_unavailable",
         "provider_spec_mismatch",
+        "provider_spec_mismatch_not_recorded",
         "worker_ownership_lost",
         "disposition_not_recorded",
+        "database_failure",
+        "superseded_after_provider_failure",
     }
 )
 
@@ -74,9 +90,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-tokens",
         type=int,
         required=True,
-        help="Hard token budget for this run (required; there is no default).",
+        help=(
+            "Token limit for this run (required; no default). Each request is admitted "
+            "on a character-based estimate, so actual usage can exceed it."
+        ),
     )
-    parser.add_argument("--max-cost-usd", type=float, default=None)
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help="Cost limit for this run, admitted on the same estimate: cost can exceed it.",
+    )
     parser.add_argument("--max-requests", type=int, default=None)
     parser.add_argument("--max-jobs", type=int, default=1)
     parser.add_argument(
@@ -87,6 +111,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--requested-by", default=None)
     return parser
+
+
+def _report_database_failure(stage: str, kind: str) -> None:
+    print(
+        f"ERROR: database failure while {stage} ({kind}); stopping. A claimed job is left "
+        "as it is for stale recovery."
+        + (
+            " The last write may or may not have been saved."
+            if kind == "commit_outcome_unknown"
+            else ""
+        ),
+        file=sys.stderr,
+    )
 
 
 def run(
@@ -186,7 +223,11 @@ def run(
             print(f"Enqueued document_embedding_job {job.id} status={job.status.value}")
             return 0
 
-        from app.embeddings.errors import EmbeddingOwnershipLostError
+        from app.embeddings.errors import (
+            EmbeddingOwnershipLostError,
+            EmbeddingStoreError,
+            WorkerSchemaError,
+        )
         from app.embeddings.worker_lock import OwnershipGuardedProvider
 
         if spec.provider != "fake":
@@ -218,6 +259,19 @@ def run(
                 return EXIT_LOCK_HELD
             provider = OwnershipGuardedProvider(provider, lock)
 
+        # Before the start audit, recovery, any claim and any provider request.
+        try:
+            svc.verify_worker_schema(db)
+        except WorkerSchemaError as exc:
+            shown = ", ".join(exc.problems[:10])
+            print(
+                f"ERROR: database schema preflight failed ({exc.category}); nothing was "
+                "claimed or changed and no provider request was made."
+                + (f" Affected: {shown}." if shown else ""),
+                file=sys.stderr,
+            )
+            return 1
+
         run_id = uuid.uuid4()
         try:
             svc.record_worker_started(
@@ -241,17 +295,26 @@ def run(
             )
             return 1
         print(f"Worker run {run_id} started (audit event committed).")
-
-        stale = svc.reclaim_stale_jobs(
-            db,
-            spec=spec,
-            stale_after_seconds=settings.embedding_stale_processing_after_seconds,
-            max_attempts=settings.embedding_job_max_attempts,
+        print(
+            "NOTE: token and cost limits are checked against estimates before each request; "
+            "actual usage and billing can exceed them."
         )
+
+        try:
+            stale = svc.reclaim_stale_jobs(
+                db,
+                spec=spec,
+                stale_after_seconds=settings.embedding_stale_processing_after_seconds,
+                max_attempts=settings.embedding_job_max_attempts,
+            )
+        except EmbeddingStoreError as exc:
+            _report_database_failure("stale recovery", exc.kind)
+            return 1
         if stale:
             print(f"Reclaimed {len(stale)} stale processing job(s): {[str(j.id) for j in stale]}")
 
         exit_code = 0
+        superseded = 0  # safely handled: by itself not a failed run
         for _ in range(args.max_jobs):
             if lock is not None:
                 try:
@@ -260,9 +323,14 @@ def run(
                     print("ERROR: worker lock ownership lost; stopping before any claim.")
                     exit_code = 1
                     break
-            result = svc.process_next_job(
-                db, provider=provider, spec=spec, budget=budget, config=config
-            )
+            try:
+                result = svc.process_next_job(
+                    db, provider=provider, spec=spec, budget=budget, config=config
+                )
+            except EmbeddingStoreError as exc:
+                _report_database_failure("claiming a job", exc.kind)
+                exit_code = 1
+                break
             if result is None:
                 print("No due pending document_embedding_job - nothing to do.")
                 break
@@ -271,13 +339,23 @@ def run(
                 f"replaced={result.replaced} unchanged={result.unchanged} "
                 f"tokens={result.tokens_used} note={result.note}"
             )
+            if result.outcome.value == "superseded":
+                superseded += 1
             if result.outcome.value == "unrecorded":
-                print(
-                    f"ERROR: {result.provider_error} could not be saved "
-                    f"({result.recording_error}); stopping. The job was not updated and no "
-                    "cooldown is stored, so check the database and vendor before running again.",
-                    file=sys.stderr,
-                )
+                if result.provider_error is None:
+                    _report_database_failure("processing a job", str(result.recording_error))
+                else:
+                    state = (
+                        "The job may or may not have been saved"
+                        if result.recording_error == "commit_outcome_unknown"
+                        else "The job was not updated"
+                    )
+                    print(
+                        f"ERROR: {result.provider_error} could not be saved "
+                        f"({result.recording_error}); stopping. {state} and no cooldown is "
+                        "stored, so check the database and vendor before running again.",
+                        file=sys.stderr,
+                    )
             if result.retry_not_before is not None:
                 print(f"Next attempt is not before {result.retry_not_before.isoformat()}.")
             if result.retry_after_seconds is not None:
@@ -292,10 +370,16 @@ def run(
                 if result.note in _CONFIGURATION_STOP_NOTES:
                     exit_code = 1
                 break
-        print(f"Run budget: tokens_used={budget.tokens_used} requests={budget.requests_made}")
+        print(
+            f"Run budget: tokens_used={budget.tokens_used} requests={budget.requests_made} "
+            f"unconfirmed_tokens={budget.unconfirmed_tokens} superseded_jobs={superseded}"
+        )
         return exit_code
     finally:
-        db.close()
+        try:
+            db.close()
+        except Exception as exc:  # noqa: BLE001 - must not replace an earlier failure
+            print(f"WARNING: closing the session failed ({type(exc).__name__}).", file=sys.stderr)
         # A real provider owns an HTTP client; the fake has nothing to close.
         close_provider = getattr(provider, "close", None)
         if callable(close_provider):

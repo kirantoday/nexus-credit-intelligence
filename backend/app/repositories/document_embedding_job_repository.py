@@ -6,6 +6,12 @@ stale-reclaim queries use `SELECT ... FOR UPDATE SKIP LOCKED` exactly like
 codebase), for the same reason: a second worker skips a row the first
 already holds rather than blocking or double-processing it.
 
+**Claim ownership.** Every claim writes a random token to `status_note`, and
+every worker-owned mutation first locks the row on `(id, processing, token)`.
+The lock is held until the caller commits, so no recovery or second claim can
+slip between the check and the write. `attempt_count` cannot serve: refunded
+attempts repeat it. Recovery and operator release do not need the token.
+
 Error messages stored here are content-free by contract (see
 `app.embeddings.errors.safe_summary`); this module never formats an
 exception itself.
@@ -21,6 +27,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.core.types import EmbeddingJobStatus
 from app.domain.document_embedding_job import DocumentEmbeddingJob, DocumentEmbeddingJobCreate
+from app.embeddings.errors import EmbeddingJobSupersededError
 from app.embeddings.scheduling import ensure_utc
 from app.models.document_embedding_job import DocumentEmbeddingJob as JobModel
 
@@ -32,6 +39,11 @@ _ACTIVE = (
     EmbeddingJobStatus.PROCESSING.value,
     EmbeddingJobStatus.HELD.value,
 )
+
+
+_CLAIM_PREFIX = "claim:"
+# `status_note` of a job recovery gave up on: nobody saw how its last attempt ended.
+EXHAUSTED_UNKNOWN_NOTE = "attempts_exhausted_outcome_unknown"
 
 
 class JobNotHeldError(Exception):
@@ -73,6 +85,43 @@ def _get_row(db: Session, job_id: uuid.UUID) -> JobModel:
     row = db.get(JobModel, job_id)
     assert row is not None, f"document_embedding_job {job_id} not found"
     return row
+
+
+def _owned_statement(job_id: uuid.UUID, claim_token: str) -> Select[tuple[JobModel]]:
+    # A job claimed before tokens existed, or a missing value, never proves
+    # ownership (`== None` would otherwise match every row with no note).
+    token = claim_token or ""
+    if not token.startswith(_CLAIM_PREFIX) or token == _CLAIM_PREFIX:
+        raise EmbeddingJobSupersededError(f"document_embedding_job {job_id}: not a claim token")
+    return (
+        select(JobModel)
+        .where(
+            JobModel.id == job_id,
+            JobModel.status == EmbeddingJobStatus.PROCESSING.value,
+            JobModel.status_note == token,
+        )
+        .execution_options(populate_existing=True)
+    )
+
+
+def _require_row(db: Session, statement: Select[tuple[JobModel]], job_id: uuid.UUID) -> JobModel:
+    row = db.execute(statement).scalars().first()
+    if row is None:
+        raise EmbeddingJobSupersededError(f"document_embedding_job {job_id} is no longer owned")
+    return row
+
+
+def lock_owned_job(db: Session, job_id: uuid.UUID, *, claim_token: str) -> JobModel:
+    """Locks the job for this claim until the caller commits or rolls back.
+    Raises `EmbeddingJobSupersededError` if the claim no longer owns it."""
+    return _require_row(db, _owned_statement(job_id, claim_token).with_for_update(), job_id)
+
+
+def verify_claim(db: Session, job_id: uuid.UUID, *, claim_token: str) -> None:
+    """A lock-free check that this claim still owns the job, to avoid paying for
+    a request that could not be saved. It can be overtaken the moment it
+    returns: only `lock_owned_job` protects a write."""
+    _require_row(db, _owned_statement(job_id, claim_token), job_id)
 
 
 def create_pending(db: Session, data: DocumentEmbeddingJobCreate) -> DocumentEmbeddingJob:
@@ -189,6 +238,7 @@ def claim_next_pending(
     row.retry_not_before = None
     row.provider_wide = False
     row.attempt_count += 1
+    row.status_note = f"{_CLAIM_PREFIX}{uuid.uuid4().hex}"
     db.flush()
     db.refresh(row)
     return _to_domain(row)
@@ -227,7 +277,11 @@ def reclaim_stale_processing(
         if row.attempt_count >= max_attempts:
             row.status = EmbeddingJobStatus.FAILED.value
             row.error_classification = "transient"
-            row.error_message = f"stale processing job exceeded max_attempts={max_attempts}"
+            row.error_message = (
+                f"stale processing job exceeded max_attempts={max_attempts}; outcome "
+                "unknown, not a confirmed document failure"
+            )
+            row.status_note = EXHAUSTED_UNKNOWN_NOTE
             row.completed_at = datetime.now(UTC)
         else:
             row.status = EmbeddingJobStatus.PENDING.value
@@ -247,6 +301,7 @@ def requeue_pending(
     db: Session,
     job_id: uuid.UUID,
     *,
+    claim_token: str,
     error_classification: str | None,
     error_message: str | None,
     note: str,
@@ -258,7 +313,7 @@ def requeue_pending(
     consumed, for stops that are not this job's fault (a budget stop).
     `retry_not_before` (UTC-aware) delays the next claim; `provider_wide`
     extends that delay to the provider/model queue."""
-    row = _get_row(db, job_id)
+    row = lock_owned_job(db, job_id, claim_token=claim_token)
     row.status = EmbeddingJobStatus.PENDING.value
     row.started_at = None
     row.error_classification = error_classification
@@ -277,6 +332,7 @@ def hold_job(
     db: Session,
     job_id: uuid.UUID,
     *,
+    claim_token: str,
     reason: str,
     provider_wide: bool,
     error_classification: str | None,
@@ -289,7 +345,7 @@ def hold_job(
     that are not this job's fault (credentials, quota, configuration); each
     request that failed is still in `embedding_call_log`."""
     moment = ensure_utc(now) if now is not None else datetime.now(UTC)
-    row = _get_row(db, job_id)
+    row = lock_owned_job(db, job_id, claim_token=claim_token)
     row.status = EmbeddingJobStatus.HELD.value
     row.started_at = None
     row.retry_not_before = None
@@ -344,8 +400,10 @@ def _clear_schedule(row: JobModel) -> None:
     row.provider_wide = False
 
 
-def mark_completed(db: Session, job_id: uuid.UUID, *, chunk_total: int) -> DocumentEmbeddingJob:
-    row = _get_row(db, job_id)
+def mark_completed(
+    db: Session, job_id: uuid.UUID, *, claim_token: str, chunk_total: int
+) -> DocumentEmbeddingJob:
+    row = lock_owned_job(db, job_id, claim_token=claim_token)
     _clear_schedule(row)
     row.status = EmbeddingJobStatus.COMPLETED.value
     row.chunk_total = chunk_total
@@ -359,21 +417,29 @@ def mark_completed(db: Session, job_id: uuid.UUID, *, chunk_total: int) -> Docum
 
 
 def mark_failed(
-    db: Session, job_id: uuid.UUID, *, error_classification: str, error_message: str
+    db: Session,
+    job_id: uuid.UUID,
+    *,
+    claim_token: str,
+    error_classification: str,
+    error_message: str,
 ) -> DocumentEmbeddingJob:
-    row = _get_row(db, job_id)
+    row = lock_owned_job(db, job_id, claim_token=claim_token)
     _clear_schedule(row)
     row.status = EmbeddingJobStatus.FAILED.value
     row.error_classification = error_classification
     row.error_message = error_message
+    row.status_note = None
     row.completed_at = datetime.now(UTC)
     db.flush()
     db.refresh(row)
     return _to_domain(row)
 
 
-def mark_blocked(db: Session, job_id: uuid.UUID, *, reason: str) -> DocumentEmbeddingJob:
-    row = _get_row(db, job_id)
+def mark_blocked(
+    db: Session, job_id: uuid.UUID, *, claim_token: str, reason: str
+) -> DocumentEmbeddingJob:
+    row = lock_owned_job(db, job_id, claim_token=claim_token)
     _clear_schedule(row)
     row.status = EmbeddingJobStatus.BLOCKED_INELIGIBLE.value
     row.status_note = reason
@@ -384,11 +450,11 @@ def mark_blocked(db: Session, job_id: uuid.UUID, *, reason: str) -> DocumentEmbe
 
 
 def add_progress(
-    db: Session, job_id: uuid.UUID, *, embedded: int, replaced: int
+    db: Session, job_id: uuid.UUID, *, claim_token: str, embedded: int, replaced: int
 ) -> DocumentEmbeddingJob:
     """Cumulative counters, incremented in the same transaction as the
     batch of embeddings they describe."""
-    row = _get_row(db, job_id)
+    row = lock_owned_job(db, job_id, claim_token=claim_token)
     row.chunks_embedded += embedded
     row.chunks_replaced += replaced
     db.flush()

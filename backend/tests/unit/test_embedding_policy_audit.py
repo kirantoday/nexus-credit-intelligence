@@ -342,7 +342,7 @@ def test_a_hold_and_its_audit_event_commit_together_with_a_reason_code_only(
     )
     store = svc.SqlJobStore(Db(log))  # type: ignore[arg-type]
     store.hold(
-        JobContext(held.id, uuid.uuid4(), uuid.uuid4(), "T", 1),
+        JobContext(held.id, uuid.uuid4(), uuid.uuid4(), "T", 1, "claim:t"),
         reason="provider_credentials_or_quota",
         provider_wide=True,
         error_classification="deterministic",
@@ -373,7 +373,7 @@ def test_a_failed_hold_audit_rolls_the_hold_back_and_raises(
     store = svc.SqlJobStore(Db(log))  # type: ignore[arg-type]
     with pytest.raises(RuntimeError):
         store.hold(
-            JobContext(uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "T", 1),
+            JobContext(uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "T", 1, "claim:t"),
             reason="r",
             provider_wide=True,
             error_classification=None,
@@ -392,7 +392,7 @@ def test_requeue_passes_the_schedule_to_the_repository(monkeypatch: pytest.Monke
     )
     later = NOW + timedelta(seconds=90)
     svc.SqlJobStore(Db()).requeue(  # type: ignore[arg-type]
-        JobContext(uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "T", 1),
+        JobContext(uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "T", 1, "claim:t"),
         error_classification="transient",
         error_message="m",
         note="n",

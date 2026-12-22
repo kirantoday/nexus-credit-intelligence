@@ -227,4 +227,5 @@ def make_job(
         document_extraction_id=uuid.UUID(int=1001),
         document_title=title,
         attempt_count=attempt_count,
+        claim_token="claim:synthetic",
     )

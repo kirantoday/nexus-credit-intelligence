@@ -104,3 +104,38 @@ def classify(exc: BaseException) -> str:
     if isinstance(exc, EmbeddingError):
         return exc.classification
     return "deterministic"
+
+
+class EmbeddingJobSupersededError(Exception):
+    """This claim no longer owns the job: it was recovered, claimed again or
+    moved on. Deliberately not an `EmbeddingError`: it is never classified as a
+    job or provider failure, and nothing may be written to the job."""
+
+
+class EmbeddingStoreError(Exception):
+    """A database step failed. Not an `EmbeddingError`: it says nothing about
+    the document or the provider. Carries a category only, never the driver's
+    message, statement or parameters.
+
+    Kinds: `database_unavailable`, `transaction_conflict`,
+    `constraint_violation`, `commit_outcome_unknown` (the write may or may not
+    have landed) and `database_error`."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        super().__init__(f"database step failed: {kind}")
+
+    @property
+    def write_rejected(self) -> bool:
+        """The database is working and definitely rolled the write back."""
+        return self.kind in ("constraint_violation", "transaction_conflict")
+
+
+class WorkerSchemaError(Exception):
+    """The database cannot be shown to support the embedding worker. Carries
+    a category and object names only."""
+
+    def __init__(self, category: str, problems: tuple[str, ...] = ()) -> None:
+        self.category = category
+        self.problems = problems
+        super().__init__(f"database schema preflight failed: {category}")

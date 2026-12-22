@@ -27,12 +27,14 @@ from app.domain.document_chunk_embedding import ChunkEmbeddingUpsert
 from app.domain.document_embedding_job import DocumentEmbeddingJobCreate
 from app.domain.embedding_call_log import EmbeddingCallLogCreate
 from app.domain.public_document_approval import PublicDocumentApprovalCreate
+from app.embeddings.errors import EmbeddingJobSupersededError
 from app.repositories import (
     document_chunk_embedding_repository,
     document_chunk_repository,
     document_embedding_job_repository,
     document_extraction_repository,
     embedding_call_log_repository,
+    embedding_schema_repository,
     provenance_repository,
     public_document_approval_repository,
     research_document_repository,
@@ -186,7 +188,13 @@ def test_job_uniqueness_is_per_active_target_and_history_is_kept(
     with pytest.raises(IntegrityError), db.begin_nested():
         document_embedding_job_repository.create_pending(db, create)
 
-    document_embedding_job_repository.mark_completed(db, first.id, chunk_total=0)
+    claimed = document_embedding_job_repository.claim_next_pending(
+        db, provider="fake", model="fake-embedding", model_version="fake-1"
+    )
+    assert claimed is not None and claimed.status_note is not None
+    document_embedding_job_repository.mark_completed(
+        db, first.id, claim_token=claimed.status_note, chunk_total=0
+    )
     again = document_embedding_job_repository.create_pending(db, create)  # allowed after finishing
     assert again.id != first.id
 
@@ -214,15 +222,69 @@ def test_claim_increments_attempts_and_a_refunded_requeue_gives_it_back(
     assert claimed is not None and claimed.status is EmbeddingJobStatus.PROCESSING
     assert claimed.attempt_count == 1
 
+    assert claimed.status_note is not None
     requeued = document_embedding_job_repository.requeue_pending(
         db,
         job.id,
+        claim_token=claimed.status_note,
         error_classification=None,
         error_message=None,
         note="budget_stop:token_budget_exhausted",
         refund_attempt=True,
     )
     assert requeued.status is EmbeddingJobStatus.PENDING and requeued.attempt_count == 0
+
+
+def test_a_superseded_claim_cannot_change_the_job(
+    embedding_db_session: Session,  # noqa: F811
+) -> None:
+    """The ownership query against PostgreSQL. One session: the row lock's
+    effect on a second connection is still not covered."""
+    db = embedding_db_session
+    document = _seed_research_document(db, _seed_issuer(db).id)
+    extraction_id = _seed_current_extraction(db, document.id)
+    document_embedding_job_repository.create_pending(
+        db,
+        DocumentEmbeddingJobCreate(
+            research_document_id=document.id,
+            document_extraction_id=extraction_id,  # type: ignore[arg-type]
+            embedding_provider="fake",
+            embedding_model="fake-embedding",
+            embedding_model_version="fake-1",
+            dimension=_DIM,
+        ),
+    )
+    old = document_embedding_job_repository.claim_next_pending(
+        db, provider="fake", model="fake-embedding", model_version="fake-1"
+    )
+    assert old is not None and old.status_note is not None
+    document_embedding_job_repository.requeue_pending(
+        db,
+        old.id,
+        claim_token=old.status_note,
+        error_classification=None,
+        error_message=None,
+        note="n",
+        refund_attempt=True,
+    )
+    new = document_embedding_job_repository.claim_next_pending(
+        db, provider="fake", model="fake-embedding", model_version="fake-1"
+    )
+    assert new is not None and new.status_note != old.status_note
+
+    with pytest.raises(EmbeddingJobSupersededError):
+        document_embedding_job_repository.mark_completed(
+            db, old.id, claim_token=old.status_note, chunk_total=0
+        )
+    current = document_embedding_job_repository.get_job(db, new.id)
+    assert current is not None and current.status is EmbeddingJobStatus.PROCESSING
+
+
+def test_the_worker_schema_preflight_accepts_the_migrated_database(
+    embedding_db_session: Session,  # noqa: F811
+) -> None:
+    """The catalog queries have only ever been answered by a test double."""
+    assert embedding_schema_repository.find_schema_problems(embedding_db_session) == []
 
 
 def test_upsert_is_idempotent_replaces_in_place_and_rejects_a_wrong_width_vector(
