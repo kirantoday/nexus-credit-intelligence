@@ -155,7 +155,24 @@ def test_list_dockets_with_no_issuer_filter_returns_only_linked_dockets(
         ),
     )
 
+    linked_issuer = _seed_issuer(db_session, legal_name=f"Docket API Test Co Linked {uuid4()}")
+    linked, _ = court_docket_repository.create_docket(
+        db_session,
+        CourtDocketCreate(
+            issuer_id=linked_issuer.id,
+            courtlistener_docket_id=uuid4().int % 900000,
+            court="Test Court",
+            docket_number="24-API-5",
+            case_name="Linked Docket Co",
+            nature_of_suit=None,
+            chapter=None,
+            date_filed=None,
+            provenance_id=provenance.id,
+        ),
+    )
+
     response = court_docket_api_service.list_dockets(db_session)
 
+    assert linked.id in {d.id for d in response.dockets}  # or the rest would prove nothing
     assert all(d.issuer_id is not None for d in response.dockets)
     assert not any(d.case_name == "Unlinked Docket Co" for d in response.dockets)
