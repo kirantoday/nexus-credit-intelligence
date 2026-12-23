@@ -200,6 +200,11 @@ def _fixture(db: Session) -> dict[str, object]:
     }
 
 
+def _group_ids(db: Session, query: str, entity_type: ET) -> set[object]:
+    resp = search_service.search(db, query, per_group_limit=10)
+    return {r.entity_id for g in resp.groups if g.entity_type == entity_type for r in g.results}
+
+
 def test_empty_query_returns_empty_response(db_session: Session) -> None:
     resp = search_service.search(db_session, "   ", per_group_limit=5)
     assert resp.exact_matches == []
@@ -270,6 +275,7 @@ def test_exact_match_excluded_from_its_own_group(db_session: Session) -> None:
     fixture = _fixture(db_session)
     issuer = fixture["issuer"]
     resp = search_service.search(db_session, _CIK, per_group_limit=5)
+    assert issuer.id in {m.entity_id for m in resp.exact_matches}
     issuer_group = next((g for g in resp.groups if g.entity_type == ET.ISSUER), None)
     if issuer_group is not None:
         assert issuer.id not in {r.entity_id for r in issuer_group.results}
@@ -315,6 +321,7 @@ def test_collection_group_matches_research_universe(db_session: Session) -> None
 def test_research_note_group_excludes_archived_notes(db_session: Session) -> None:
     fixture = _fixture(db_session)
     note = fixture["note"]
+    assert note.id in _group_ids(db_session, _ISSUER_NAME, ET.RESEARCH_NOTE)
     research_note_service.archive_note(db_session, note.id, archived_by="test")
 
     resp = search_service.search(db_session, _ISSUER_NAME, per_group_limit=10)
@@ -375,6 +382,7 @@ def test_research_document_type_underscore_is_tokenized(db_session: Session) -> 
 def test_research_document_group_excludes_archived_documents(db_session: Session) -> None:
     fixture = _fixture(db_session)
     document = fixture["document"]
+    assert document.id in _group_ids(db_session, _ISSUER_NAME, ET.RESEARCH_DOCUMENT)
     research_document_service.archive_document(db_session, document.id, archived_by="test")
 
     resp = search_service.search(db_session, _ISSUER_NAME, per_group_limit=10)
@@ -390,6 +398,7 @@ def test_research_document_search_does_not_reference_extracted_text(db_session: 
     references that column."""
     fixture = _fixture(db_session)
     document = fixture["document"]
+    assert document.id in _group_ids(db_session, _ISSUER_NAME, ET.RESEARCH_DOCUMENT)
     resp = search_service.search(
         db_session, f"{_STAMP} some-clause-that-would-only-exist-in-pdf-body", per_group_limit=10
     )
@@ -416,7 +425,7 @@ def test_sec_filing_thin_search_does_not_match_accession_number_substring(
             classification=DataClassification.PUBLIC,
         ),
     )
-    sec_filing_repository.create_filing(
+    filing, _ = sec_filing_repository.create_filing(
         db_session,
         SecFilingCreate(
             issuer_id=issuer.id,
@@ -426,6 +435,9 @@ def test_sec_filing_thin_search_does_not_match_accession_number_substring(
             provenance_id=provenance.id,
         ),
     )
+
+    # The filing is searchable by form type, so its absence below is meaningful.
+    assert filing.id in _group_ids(db_session, "8-K", ET.SEC_FILING)
 
     resp = search_service.search(db_session, _STAMP[:6], per_group_limit=5)
     filing_group = next((g for g in resp.groups if g.entity_type == ET.SEC_FILING), None)

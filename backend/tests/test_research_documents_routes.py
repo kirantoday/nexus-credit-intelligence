@@ -23,11 +23,13 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
 from app.api.routes.research_documents import _get_storage_client
 from app.main import app
 from app.models.research_document import ResearchDocument
 from app.storage.fake_storage_client import FakeStorageClient
+from tests.integration.test_search_service import _fixture
 from tests.route_isolation import OfflineSession, dependency_override, error_locations
 
 # Tests marked `requires_database` assert what a real query returns and stay gated;
@@ -81,11 +83,15 @@ def test_update_metadata_of_unknown_document_returns_404(
 
 
 @pytest.mark.requires_database
-def test_list_documents_returns_200_with_summary_fields(client: TestClient) -> None:
+def test_list_documents_returns_200_with_summary_fields(
+    client: TestClient, db_session: Session
+) -> None:
+    document = _fixture(db_session)["document"]
     response = client.get("/api/research-documents")
     assert response.status_code == 200
     body = response.json()
     assert "documents" in body
+    assert str(document.id) in {row["id"] for row in body["documents"]}
     for document in body["documents"]:
         assert "issuer_legal_name" in document
         assert "issuer_ticker" in document
