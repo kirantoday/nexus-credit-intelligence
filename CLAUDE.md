@@ -76,6 +76,14 @@ on a GitHub-hosted CI runner, created and destroyed by a reviewed workflow. It
 never covers local, persistent or production databases, and accepting the ADR did
 not authorize any run.
 
+A second (ADR-023, accepted): in that CI workflow only, one restricted, disposable,
+non-database container that runs pytest, with no host mounts, no Docker socket and
+no external network. Any other use of Docker stays prohibited.
+
+An architectural exception needs the repository maintainer's acceptance. A
+collaborator's authorization does not establish it, and acceptance does not
+authorize workflow activation, a database run, a merge or a deployment.
+
 ---
 
 # Architecture Boundaries

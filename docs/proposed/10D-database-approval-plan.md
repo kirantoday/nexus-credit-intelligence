@@ -272,7 +272,9 @@ Tooling: `backend/tests/ci_database/`. Inactive workflow:
 | Offline hardening (Phase 2B.2a.1) | Given | Implemented; not run against PostgreSQL |
 | Activate the workflow; one bootstrap run to 0023 (Phase 2B.2b) | Separate | Given and run once (51235678907, success). Accepted by the collaborator; that authorization is spent |
 | Offline test enablement (Phase 2B.3a) | Given | Implemented; inactive; nothing run against PostgreSQL |
-| Accept ADR-023 (test-runner container) | Repository maintainer | Pending |
+| Accept ADR-023 (test-runner container, with in-memory `/tmp`) | Repository maintainer | Accepted (approval reported by the collaborator) |
+| Accept Phase 2B.3a | Collaborator | Accepted: offline implementation complete, conditional readiness |
+| Offline security hardening (Phase 2B.3a.1) | Given | Implemented; inactive; nothing run against PostgreSQL |
 | Run the integration and concurrency suite (Phase 2B.3b) | Separate | Pending |
 | Promote drafts or migrate any real database | Separate | Not requested |
 

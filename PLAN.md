@@ -741,6 +741,8 @@ If implementation reveals that an architectural change is genuinely required:
 - **One exception for testing (ADR-022):** a disposable, synthetic-data PostgreSQL
   on a GitHub-hosted CI runner. It never covers local, persistent or production
   databases, and each run needs its own authorization.
+- **A second exception, for running those tests (ADR-023):** one restricted,
+  disposable, non-database container that runs pytest in that CI workflow only.
 - **Shared Supabase project, schema-isolated** (ADR-013): Nexus reuses an existing
   Supabase project that also supports another application, rather than provisioning
   a dedicated one. Isolation is enforced by Postgres schema, not by project: every
@@ -796,7 +798,8 @@ Supabase PostgreSQL + pgvector + pg_trgm  (+ Supabase Storage for large document
 - Use a separate Supabase project (or at minimum a separate schema) for dev/test vs.
   staging/production, where practical.
 - Docker is kept **only** as an optional packaging step for the Railway backend
-  (a `Dockerfile` for the FastAPI app), never for running a database.
+  (a `Dockerfile` for the FastAPI app), never for running a database. The only
+  exceptions are the CI test containers of ADR-022 and ADR-023.
 
 ---
 
