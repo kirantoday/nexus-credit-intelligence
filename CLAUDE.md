@@ -71,11 +71,10 @@ and every other page are drill-downs from it, not replacements for it.
 Docker is permitted only as an optional packaging step for the Railway backend
 (a `Dockerfile`), never for running a database.
 
-One narrow exception is **proposed** in
-`docs/proposed/ADR-022-ephemeral-ci-postgresql.md`: a disposable, synthetic-data
-PostgreSQL on a GitHub-hosted runner. It is not in force until the repository
-maintainer accepts that ADR, and it never covers local, persistent or production
-databases.
+One narrow exception (ADR-022, accepted): a disposable, synthetic-data PostgreSQL
+on a GitHub-hosted CI runner, created and destroyed by a reviewed workflow. It
+never covers local, persistent or production databases, and accepting the ADR did
+not authorize any run.
 
 ---
 

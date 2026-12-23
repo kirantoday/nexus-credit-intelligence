@@ -258,7 +258,7 @@ offline tests only; no database evidence):**
 | `backend/alembic/drafts/README.md` | Its first table lists 0021 and 0022; its later section covers 0023. Unchanged |
 | `backend/tests/unit/test_embedding_migration_drafts.py` | Guards 0021 and 0022; the 0023 test is separate. Unchanged |
 
-## 11. Disposable CI database (ADR-022, Proposed)
+## 11. Disposable CI database (ADR-022, Accepted)
 
 This is an alternative to the Supabase target of section 4 **for testing only**.
 Tooling: `backend/tests/ci_database/`. Inactive workflow:
@@ -268,10 +268,15 @@ Tooling: `backend/tests/ci_database/`. Inactive workflow:
 | Step | Approval | State |
 |---|---|---|
 | Tooling and offline tests | Given (Phase 2B.2a) | Implemented; no database contacted |
-| Accept ADR-022 | Repository maintainer | Pending |
-| Activate the workflow; first bootstrap to 0023 (Phase 2B.2b) | Separate | Pending. Applying the drafts there is conditionally approved |
+| Accept ADR-022 | Repository maintainer | Accepted (approval reported by the collaborator) |
+| Offline hardening (Phase 2B.2a.1) | Given | Implemented; not run against PostgreSQL |
+| Activate the workflow; one bootstrap run to 0023 (Phase 2B.2b) | Separate | Pending. Applying the drafts there is conditionally approved |
 | Integration and concurrency suite (Phase 2B.3) | Separate | Pending. pytest is not yet wired to this database |
 | Promote drafts or migrate any real database | Separate | Not requested |
+
+One authorization covers one run of one reviewed commit. A corrective run needs a
+new review. Nothing in this section has shown that the migrations or the tooling
+work on PostgreSQL.
 
 The embedding and general guards of section 4 do not accept this database
 (loopback, no TLS). Running the suite there needs a reviewed wiring change.

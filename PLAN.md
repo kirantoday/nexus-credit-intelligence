@@ -738,6 +738,9 @@ If implementation reveals that an architectural change is genuinely required:
 - Supabase-managed PostgreSQL only, in every environment (local dev, test, staging,
   production). No local PostgreSQL container, no Docker Compose database service, no
   SQLite.
+- **One exception for testing (ADR-022):** a disposable, synthetic-data PostgreSQL
+  on a GitHub-hosted CI runner. It never covers local, persistent or production
+  databases, and each run needs its own authorization.
 - **Shared Supabase project, schema-isolated** (ADR-013): Nexus reuses an existing
   Supabase project that also supports another application, rather than provisioning
   a dedicated one. Isolation is enforced by Postgres schema, not by project: every

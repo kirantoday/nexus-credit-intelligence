@@ -1261,3 +1261,75 @@ or, more dangerously, produces a real false positive, revisit the specific
 signal weights and the passing threshold — the underlying architecture
 (`court_docket_matcher` as a pure, independently testable module) is
 designed to make that a parameter change, not a redesign.
+
+---
+
+## ADR-022: A CI-only exception for a disposable PostgreSQL on GitHub-hosted runners
+
+**Date:** 2026-12-22 (acceptance recorded; the date the approval was given is not recorded)
+**Status:** Accepted
+
+**Acceptance basis**
+The repository maintainer's approval was reported by the requesting collaborator.
+No GitHub review, signature or approval reference is recorded here. Acceptance
+covers the exception below. It does not authorize any database run.
+
+**Numbering**
+ADR-021 (document embeddings) is still Proposed in `docs/proposed/` and has not
+been appended to this log.
+
+**Context**
+The offline tests use fakes. They cannot show that the migrations build a database
+from empty, or that locking, `SKIP LOCKED`, advisory locks, partial unique
+indexes, `ON CONFLICT`, `vector` and `pg_trgm` behave as assumed. The only
+existing database is a shared Supabase project serving production and other
+applications (ADR-013); test data or draft schema there is unacceptable,
+including in a separate schema. ADR-001 prohibits local and Dockerized
+PostgreSQL.
+
+**Decision**
+Allow one Dockerized PostgreSQL, only where all of the following hold:
+
+- a GitHub-hosted temporary runner, started by the reviewed workflow;
+- a new instance for each authorized run, on `tmpfs`, published to loopback only;
+- synthetic data only;
+- test-only configuration: no production or application database settings, no
+  repository secrets and no provider credentials;
+- disposal at the end of the job, and with the runner.
+
+Everything else is unchanged: no local PostgreSQL, no Docker Compose database, no
+persistent test database, no SQLite, and Supabase PostgreSQL everywhere the
+application runs. ADR-001 is amended only by this exception. ADR-013 still governs
+every real database; its `nexus` schema rules apply inside the disposable one too,
+and nothing here authorizes a change to the shared project.
+
+**Alternatives Considered**
+- The shared project, or another schema in it — rejected: not isolation.
+- A separate disposable Supabase project — fits the earlier rules and remains the
+  alternative; rejected as primary because it needs stored credentials, a manual
+  lifecycle and possibly cost.
+- A local PostgreSQL or Docker installation — rejected: harder to reproduce and to
+  keep isolated from other local work.
+- A local Supabase stack — rejected: far more services than the database needs.
+- Offline mocks only — rejected: cannot verify database behaviour.
+
+**Tradeoffs**
+The test database is not Supabase: no pooler, different roles, defaults and
+hardware. A check on a real Supabase target is still needed before any production
+rollout. Workflow and environment checks prevent accidents, not a collaborator who
+edits them. Steps of one job share a machine, so role separation does not contain
+hostile code.
+
+**Consequences**
+- Tooling lives in `backend/tests/ci_database/`, with its own safety profile. The
+  existing database guards are unchanged.
+- `PLAN.md` § Database and `CLAUDE.md` name the exception.
+- Each of these still needs its own authorization: activating the workflow and each
+  run; applying draft migrations 0021–0023 (disposable database only); running the
+  integration suite; anything touching production.
+- Removal: delete the workflow and the tooling with its tests. No database or
+  external resource outlives a run.
+
+**Future Revisit Recommendation**
+Revisit the pinned image before every phase that runs it, and the exception itself
+if a disposable Supabase target becomes practical.

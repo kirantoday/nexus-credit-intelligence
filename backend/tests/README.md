@@ -65,7 +65,7 @@ disposable. Commit containment through savepoints is unit-tested with fakes only
 **TLS.** `sslmode=require` encrypts but does not verify the server's name.
 `verify-full` with a trusted root certificate should be required later.
 
-## Disposable CI database (ADR-022, Proposed; never run)
+## Disposable CI database (ADR-022; never run)
 
 `tests/ci_database/` bootstraps one PostgreSQL inside a GitHub Actions job. It is
 a separate profile: the contracts above are unchanged and still refuse loopback.
@@ -79,11 +79,17 @@ python -m tests.ci_database.run verify
 
 **Configuration** is set only by the workflow template
 (`docs/proposed/10D-ci-database-workflow.yml.template`): GitHub-hosted Linux, this
-repository, a push to `ci-database/**`, `127.0.0.1:55432`, database
-`nexus_ci_<run>_<attempt>`, a matching confirmation string, two independent
+repository, the push that creates `ci-database/<reviewed commit>`, first attempt
+only, `127.0.0.1:55432`, database `nexus_ci_<run>_1`, a matching confirmation string, two independent
 per-run markers and one password per role. No URL is accepted. Any application,
 URL, libpq, provider or other test-contract variable, or a `.env` file, refuses
 the run.
+
+**One run per approval.** The workflow skips later pushes and re-runs, and fails
+unless the branch is the reviewed commit plus one commit that copies the workflow
+source unchanged and updates its guard test. Anyone who can push can edit these
+checks; they stop accidents. A GitHub environment with required reviewers would be
+a stronger control and needs a maintainer to change repository settings.
 
 **Trust.** The job creates the container and passes a nonce as `cluster_name`,
 which only takes effect at server start. Provisioning needs an untouched server
@@ -97,8 +103,22 @@ existing database.
 pgvector 0.8.0 according to Docker Hub registry metadata. Never pulled here; the
 tooling checks server and extension versions at run time.
 
-**Limits.** Environment checks can be forged on purpose. Job steps share one
-machine. The image is not Supabase (no pooler, different roles).
+**Image review.** The image is pinned by digest. Review it, including upstream
+release notes, before each authorized run. The container holds synthetic data,
+listens on loopback and serves only the job.
+
+**Credentials and cleanup.** Passwords are generated per run, masked, and passed
+per step. The bootstrap password stays visible in `docker inspect` until disposal
+but stops working after provisioning; a step with Docker access could still enter
+the container. Disposal is a best-effort `always()` step; a cancelled or lost job
+relies on the hosted runner being discarded.
+
+**Evidence.** The run page shows a summary table, and the same facts as two
+annotations that are readable without downloading job logs. Stages that did not
+run read `skipped`. Versions and revision appear only if final verification passed.
+
+**Limits.** Environment checks can be forged on purpose. The image is not Supabase
+(no pooler, different roles).
 
 **Not implemented yet:** pytest fixtures for this database, and downgrade or
 failure checks. Planned for the latter, in the disposable database only: a failed
