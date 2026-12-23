@@ -1,0 +1,361 @@
+# Reviewed source of the database TEST workflow (Phase 2B.3b). While it is in
+# docs/proposed/ it is inactive: GitHub Actions reads only .github/workflows/*.yml.
+# The bootstrap-only source beside it is kept unchanged as the record of 2B.2b.
+#
+# ADR-023 permits the second, non-database container. It does not permit activating
+# this or running it: one execution must be separately authorized.
+#   1. Take the reviewed commit <sha> (full 40 characters).
+#   2. Create branch ci-database/<sha> from it.
+#   3. In ONE non-merge commit, copy this file unchanged to
+#      .github/workflows/database-integration.yml and update
+#      backend/tests/unit/test_ci_database_workflow.py.
+#   4. Push the branch once, when it is new.
+# A later push or a re-run is skipped. These are guards against accidents: anyone
+# who can push can edit this file.
+name: Database integration tests (ephemeral)
+
+on:
+  push:
+    branches: ["ci-database/**"]
+
+permissions:
+  contents: read
+
+# One run at a time across all branches.
+concurrency:
+  group: database-integration
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    name: Disposable PostgreSQL integration tests
+    # Only the push that creates the branch, and never a re-run.
+    if: >-
+      github.repository == 'kirantoday/nexus-credit-intelligence' &&
+      github.event.created &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+    env:
+      # Identifiers only. No secret is defined here and no repository secret is used.
+      NEXUS_PG_IMAGE: pgvector/pgvector:0.8.7-pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+      NEXUS_ALLOW_EPHEMERAL_CI_DB: "1"
+      NEXUS_CI_DB_HOST: "127.0.0.1"
+      NEXUS_CI_DB_PORT: "55432"
+      NEXUS_CI_DB_NAME: nexus_ci_${{ github.run_id }}_${{ github.run_attempt }}
+      NEXUS_CI_DB_CONFIRM: ephemeral:127.0.0.1:55432/nexus_ci_${{ github.run_id }}_${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Confirm this is the reviewed commit plus the activation only
+        id: reviewed
+        run: |
+          set -euo pipefail
+          echo "NEXUS_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          reviewed="${GITHUB_REF_NAME#ci-database/}"
+          [[ "$reviewed" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
+          # Exactly one parent, and it is the reviewed commit. The commit object is
+          # read directly: a shallow clone can hide parents from history walking.
+          parents="$(git cat-file commit HEAD | sed -n '/^$/q; s/^parent //p')"
+          [ "$parents" = "$reviewed" ]
+          git cat-file -e "$reviewed^{commit}"
+          workflow=.github/workflows/database-integration.yml
+          guard_test=backend/tests/unit/test_ci_database_workflow.py
+          # Raw form without rename detection shows every path, status and mode.
+          changes="$(git diff --no-renames --raw "$reviewed" HEAD)"
+          added=no
+          while IFS=$'\t' read -r meta path; do
+            read -r old_mode new_mode _ _ status <<< "$meta"
+            case "$old_mode $new_mode $status $path" in
+              ":000000 100644 A $workflow") added=yes ;;
+              ":100644 100644 M $guard_test") ;;
+              *) echo "unexpected change: $status $path" >&2; exit 1 ;;
+            esac
+          done <<< "$changes"
+          [ "$added" = yes ]
+          # Byte for byte the workflow source as reviewed.
+          [ "$(git rev-parse "HEAD:$workflow")" = \
+            "$(git rev-parse "$reviewed:docs/proposed/10D-ci-database-tests-workflow.yml.template")" ]
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Build the restricted test image (no credential exists yet)
+        id: image
+        run: docker build --file tests/ci_database/Dockerfile.tests --tag nexus-ci-tests .
+
+      - name: Generate throwaway credentials and run identity
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/nexus-ci"
+          for role in bootstrap migrator tester; do
+            password="$(openssl rand -hex 32)"
+            echo "::add-mask::$password"
+            printf '%s' "$password" > "$RUNNER_TEMP/nexus-ci/$role"
+          done
+          nonce="nexus-ci-$(openssl rand -hex 16)"
+          marker="nexus-disposable:$(openssl rand -hex 16)"
+          # Not credentials, but kept out of the public log as well.
+          echo "::add-mask::$nonce"
+          echo "::add-mask::$marker"
+          echo "NEXUS_CI_SERVER_NONCE=$nonce" >> "$GITHUB_ENV"
+          echo "NEXUS_CI_DB_MARKER=$marker" >> "$GITHUB_ENV"
+
+      - name: Start a new PostgreSQL container
+        id: container
+        run: |
+          set -euo pipefail
+          # Passed by name, so the value is never on a command line.
+          export POSTGRES_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/bootstrap")"
+          docker run --detach --name nexus-ci-db \
+            --tmpfs /var/lib/postgresql/data:rw \
+            --publish 127.0.0.1:55432:55432 \
+            --env POSTGRES_USER=nexus_ci_bootstrap \
+            --env POSTGRES_DB=postgres \
+            --env POSTGRES_PASSWORD \
+            --env POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
+            "$NEXUS_PG_IMAGE" \
+            -c port=55432 \
+            -c "cluster_name=$NEXUS_CI_SERVER_NONCE" \
+            -c log_statement=none \
+            -c log_min_error_statement=panic \
+            -c statement_timeout=120000
+          # TCP answers only once initialization has finished.
+          for _ in $(seq 1 60); do
+            if docker exec nexus-ci-db pg_isready -h 127.0.0.1 -p 55432 -U nexus_ci_bootstrap; then exit 0; fi
+            sleep 2
+          done
+          echo "PostgreSQL did not become ready" >&2
+          exit 1
+
+      - name: Provision the database (checks an untouched server first)
+        id: provision
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/nexus-ci"
+          NEXUS_CI_BOOTSTRAP_PASSWORD="$(cat "$dir/bootstrap")" \
+          NEXUS_CI_MIGRATOR_PASSWORD="$(cat "$dir/migrator")" \
+          NEXUS_CI_TESTER_PASSWORD="$(cat "$dir/tester")" \
+            python -m tests.ci_database.run provision
+          rm "$dir/bootstrap"
+
+      - name: Released migrations to 0020
+        id: released
+        run: |
+          NEXUS_CI_MIGRATOR_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/migrator")" \
+            python -m tests.ci_database.run migrate released
+
+      - name: Draft 0021
+        id: draft_0021
+        run: |
+          NEXUS_CI_MIGRATOR_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/migrator")" \
+            python -m tests.ci_database.run migrate 0021
+
+      - name: Draft 0022
+        id: draft_0022
+        run: |
+          NEXUS_CI_MIGRATOR_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/migrator")" \
+            python -m tests.ci_database.run migrate 0022
+
+      - name: Draft 0023
+        id: draft_0023
+        run: |
+          NEXUS_CI_MIGRATOR_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/migrator")" \
+            python -m tests.ci_database.run migrate 0023
+
+      - name: Restricted role and schema preflight
+        id: verify
+        run: |
+          NEXUS_CI_TESTER_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/tester")" \
+            python -m tests.ci_database.run verify | tee "$RUNNER_TEMP/nexus-ci-evidence.txt"
+
+      - name: Retire the migration role
+        id: retire
+        run: |
+          NEXUS_CI_MIGRATOR_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/migrator")" \
+            python -m tests.ci_database.run retire
+          rm "$RUNNER_TEMP/nexus-ci/migrator"
+
+      - name: Cut the database off from every network
+        id: isolate
+        run: |
+          set -euo pipefail
+          # Only its own loopback remains; the test container joins that and nothing else.
+          docker network disconnect bridge nexus-ci-db
+          networks="$(docker inspect --format '{{len .NetworkSettings.Networks}}' nexus-ci-db)"
+          [ "$networks" = "0" ]
+
+      - name: Create the restricted test container without starting it
+        id: create
+        run: |
+          set -euo pipefail
+          NEXUS_CI_TESTER_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/tester")"
+          export NEXUS_CI_TESTER_PASSWORD
+          rm "$RUNNER_TEMP/nexus-ci/tester"
+          database="$(docker inspect --format '{{.Id}}' nexus-ci-db)"
+          # Variables are passed by name, never on the command line. The one mount
+          # is the approved in-memory /tmp (ADR-023).
+          id="$(docker create --name nexus-ci-tests \
+            --network "container:$database" \
+            --user 65534:65534 \
+            --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
+            --ipc none \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --pids-limit 512 \
+            --memory 4g \
+            --env NEXUS_ALLOW_EPHEMERAL_CI_DB \
+            --env CI --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT --env RUNNER_OS \
+            --env GITHUB_REPOSITORY --env GITHUB_EVENT_NAME --env GITHUB_REF \
+            --env GITHUB_WORKFLOW_REF --env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT \
+            --env NEXUS_CI_DB_HOST --env NEXUS_CI_DB_PORT --env NEXUS_CI_DB_NAME \
+            --env NEXUS_CI_DB_CONFIRM --env NEXUS_CI_DB_MARKER --env NEXUS_CI_SERVER_NONCE \
+            --env NEXUS_CI_TESTER_PASSWORD \
+            nexus-ci-tests)"
+          [[ "$id" =~ ^[0-9a-f]{64}$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Verify both containers before anything is released
+        id: inspect
+        env:
+          TEST_ID: ${{ steps.create.outputs.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/nexus-inspect"
+          mkdir "$dir"
+          # The raw files hold environment values: never printed, always removed.
+          docker image inspect nexus-ci-tests > "$dir/image.json"
+          docker inspect "$TEST_ID" > "$dir/container.json"
+          docker inspect nexus-ci-db > "$dir/database.json"
+          docker exec nexus-ci-db cat /proc/net/route > "$dir/route"
+          docker exec nexus-ci-db cat /proc/net/ipv6_route > "$dir/ipv6_route"
+          status=0
+          python -m tests.ci_database.container_check "$dir" \
+            | tee "$RUNNER_TEMP/nexus-ci-containers.txt" || status=$?
+          rm -rf "$dir"
+          exit "$status"
+
+      - name: Run the database tests as the restricted role
+        id: tests
+        timeout-minutes: 15
+        env:
+          TEST_ID: ${{ steps.create.outputs.id }}
+        run: |
+          set -euo pipefail
+          [[ "$TEST_ID" =~ ^[0-9a-f]{64}$ ]]
+          # Output of the tests must not be able to issue workflow commands.
+          token="$(openssl rand -hex 16)"
+          echo "::stop-commands::$token"
+          status=0
+          # Starts the container that was just verified, by its id.
+          docker start --attach "$TEST_ID" | tee "$RUNNER_TEMP/nexus-ci-tests.txt" || status=$?
+          echo "::$token::"
+          # The engine's record of this container must agree. Only these fields are read.
+          state="$(docker inspect --type container --format \
+            '{{.Id}} {{.State.Status}} {{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}} {{if .State.Error}}error{{else}}none{{end}}' \
+            "$TEST_ID")" || state=unreadable
+          if [ "$status" -ne 0 ] || [ "$state" != "$TEST_ID exited false 0 false none" ]; then
+            echo "test run refused: attach=$status state=${state#"$TEST_ID "}" >&2
+            exit "$(( status > 0 ? status : 1 ))"
+          fi
+          # Exit code 0 is not enough, since a process can end early. The suite's final
+          # report must be complete too. It can only fail the run, never rescue it.
+          total="$(grep -vcE '^(#|$)' tests/ci_database/manifest.txt)"
+          for line in "tests_selected=$total" "tests_passed=$total" tests_skipped=0 database_left_empty=yes; do
+            if ! grep -qxF "evidence: $line" "$RUNNER_TEMP/nexus-ci-tests.txt"; then
+              echo "test run refused: the final report lacks $line" >&2
+              exit 1
+            fi
+          done
+          echo "evidence: test_container_exit=0" >> "$RUNNER_TEMP/nexus-ci-containers.txt"
+
+      - name: Dispose of the database
+        id: dispose
+        if: always()
+        # Must work even when the checkout itself failed.
+        working-directory: /tmp
+        run: |
+          set -euo pipefail
+          docker rm --force --volumes nexus-ci-tests > /dev/null 2>&1 || true
+          docker rm --force --volumes nexus-ci-db > /dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/nexus-ci" "$RUNNER_TEMP/nexus-inspect"
+          left="$(docker ps --all --quiet --filter 'name=^nexus-ci-(db|tests)$')"
+          [ -z "$left" ]
+
+      - name: Sanitized execution summary
+        if: always()
+        working-directory: /tmp
+        env:
+          JOB_STATUS: ${{ job.status }}
+          STAGES: >-
+            reviewed=${{ steps.reviewed.outcome }}
+            container=${{ steps.container.outcome }}
+            provision=${{ steps.provision.outcome }}
+            released_0020=${{ steps.released.outcome }}
+            draft_0021=${{ steps.draft_0021.outcome }}
+            draft_0022=${{ steps.draft_0022.outcome }}
+            draft_0023=${{ steps.draft_0023.outcome }}
+            verify=${{ steps.verify.outcome }}
+            image=${{ steps.image.outcome }}
+            retire=${{ steps.retire.outcome }}
+            isolate=${{ steps.isolate.outcome }}
+            create=${{ steps.create.outcome }}
+            inspect=${{ steps.inspect.outcome }}
+            tests=${{ steps.tests.outcome }}
+            disposal=${{ steps.dispose.outcome }}
+        run: |
+          set -euo pipefail
+          duration=unknown
+          if [ -n "${NEXUS_CI_STARTED:-}" ]; then
+            duration="$(( $(date +%s) - NEXUS_CI_STARTED ))s"
+          fi
+          facts=(
+            "commit=$GITHUB_SHA" "run=$GITHUB_RUN_ID" "attempt=$GITHUB_RUN_ATTEMPT"
+            "runner=$RUNNER_ENVIRONMENT/$RUNNER_OS" "status=$JOB_STATUS" "duration=$duration"
+          )
+          read -r -a stages <<< "$STAGES"
+          # Present only if every verification passed.
+          # The stage outcomes above are authoritative; these lines are detail, and
+          # both files are written by the runner's own steps.
+          for file in "$RUNNER_TEMP/nexus-ci-evidence.txt" "$RUNNER_TEMP/nexus-ci-containers.txt"; do
+            if [ -f "$file" ]; then
+              while read -r label value; do
+                if [ "$label" = "evidence:" ]; then facts+=("$value"); fi
+              done < "$file"
+            fi
+          done
+          # Test output is untrusted: only these exact shapes are repeated, apart from
+          # the facts above and labelled as what the tests reported.
+          reported=()
+          if [ -f "$RUNNER_TEMP/nexus-ci-tests.txt" ]; then
+            shapes='tests_(selected|passed|skipped)=[0-9]{1,5}|authentication_preflight=passed|database_left_empty=yes'
+            mapfile -t reported < <(grep -xE "evidence: ($shapes)" "$RUNNER_TEMP/nexus-ci-tests.txt" \
+              | tail -n 5 | cut -d' ' -f2 || true)
+          fi
+          {
+            echo "## Disposable database run"
+            echo "| Item | Value |"
+            echo "|---|---|"
+            for item in "${facts[@]}" "${stages[@]}"; do echo "| ${item%%=*} | ${item#*=} |"; done
+            for item in "${reported[@]}"; do echo "| reported by tests, unverified: ${item%%=*} | ${item#*=} |"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Also as annotations, which are readable without downloading job logs.
+          echo "::notice title=database-run::${facts[*]}"
+          echo "::notice title=database-stages::${stages[*]}"
+          if (( ${#reported[@]} )); then
+            echo "::notice title=database-tests-reported-unverified::${reported[*]}"
+          fi
