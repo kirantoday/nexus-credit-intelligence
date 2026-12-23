@@ -135,7 +135,7 @@ cleanup.
 **Removal.** Delete the workflow (if activated), this directory, its
 `test_ci_database_*` tests and support module, and the template.
 
-## Database suite on the CI database (Phase 2B.3a; never run)
+## Database suite on the CI database (Phase 2B.3a)
 
 Workflow source: `docs/proposed/10D-ci-database-tests-workflow.yml.template`
 (inactive). Its second container is permitted by ADR-023; running it is not.
@@ -176,8 +176,13 @@ each must start from an empty database and restore it, or it and the later ones
 fail (`ci_database/cleanup.py`). This is for one disposable, serial run only, never
 a shared or populated database. One fresh database per run.
 
-**Expect first-run failures.** Many tests were written against a populated shared
-database, and the preconditions added in Phase 2B.3a have not run anywhere.
+**No pre-existing data.** A database test creates what it asserts on; it may not
+rely on an earlier sync, script or test. The first supervised run (Phase 2B.3b)
+passed 344 of 347: the other three read SOFR and high-yield data that a one-time
+live FRED sync had left in a shared database. They now create synthetic
+observations (`integration/synthetic_fred.py`) inside the rolled-back
+transaction, so they test the database query, not live-synced FRED data. That
+correction has been checked offline only; it needs a separately authorized run.
 
 ## Live provider tests
 
