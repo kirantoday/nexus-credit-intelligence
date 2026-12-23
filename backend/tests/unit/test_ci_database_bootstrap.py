@@ -32,6 +32,7 @@ from tests.unit.ci_database_support import (
     MARKER,
     MIGRATOR_PASSWORD,
     TESTER_PASSWORD,
+    FakeAuthentication,
     FakeServer,
     ci_environment,
 )
@@ -129,7 +130,8 @@ def test_extensions_go_to_public_and_the_bootstrap_password_is_removed() -> None
         return result
 
     server_proxy = type("Proxy", (), {"execute": staticmethod(execute)})()
-    provision.prepare_database(server_proxy, profile)
+    server.authentication = signing_in = FakeAuthentication()
+    provision.prepare_database(server_proxy, profile, probing=signing_in)
     assert "CREATE EXTENSION vector WITH SCHEMA public" in server.statements
     assert server.statements[-1] == "ALTER ROLE nexus_ci_bootstrap PASSWORD NULL"
 
@@ -588,10 +590,26 @@ class _Cluster:
             server.extensions.append((name, verify.EXTENSIONS[name][0], "public"))
 
 
-def test_the_provision_command_succeeds_in_order(capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_provision_command_succeeds_in_order(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     cluster = _Cluster()
-    code = run.main(["provision"], engine_factory=cluster.engine, env=ci_environment("provision"))
+    signing_in = FakeAuthentication()
+    created = cluster.apply
+
+    def apply(sql: str, server: FakeServer) -> None:
+        signing_in.observe(sql)
+        created(sql, server)
+
+    monkeypatch.setattr(cluster, "apply", apply)
+    code = run.main(
+        ["provision"],
+        engine_factory=cluster.engine,
+        env=ci_environment("provision"),
+        probing=signing_in,
+    )
     output = capsys.readouterr()
+    assert signing_in.passwords["nexus_ci_bootstrap"] is None
     assert (code, output.out, output.err) == (0, "provision: ok\n", "")
     database = "nexus_ci_123456_1"
     assert [name for name, _ in cluster.engines] == ["postgres", database]

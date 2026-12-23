@@ -11,9 +11,10 @@ letters and digits. Callers must never print a driver error: it quotes the SQL.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
-from tests.ci_database import verify
+from tests.ci_database import authentication, verify
 from tests.ci_database.profile import (
     BOOTSTRAP_ROLE,
     MARKER_RE,
@@ -35,6 +36,8 @@ PUBLIC_OBJECTS_SQL = (
     "WHERE n.nspname = 'public') + (SELECT count(*) FROM pg_type t "
     "JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 'public')"
 )
+# Server-side evidence, readable only while the bootstrap role can still sign in.
+HBA_SQL = "SELECT type, auth_method, coalesce(error, '') FROM pg_hba_file_rules"
 _ROLE_OPTIONS = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
 
 
@@ -77,13 +80,35 @@ def create_database(connection: Any, profile: CiProfile) -> None:
     run(connection, f'GRANT CONNECT ON DATABASE "{name}" TO {TESTER_ROLE}')
 
 
-def prepare_database(connection: Any, profile: CiProfile) -> None:
+def verify_host_authentication(connection: Any) -> None:
+    """Every network rule must demand SCRAM. Socket rules are not reachable from
+    another container and are not covered."""
+    rules = [tuple(r) for r in run(connection, HBA_SQL)]
+    network = [method for kind, method, _ in rules if kind.startswith("host")]
+    if any(error for _, _, error in rules):
+        raise CiVerificationError("the authentication configuration has errors")
+    if not network or set(network) != {"scram-sha-256"}:
+        raise CiVerificationError("a network rule does not require a password")
+
+
+def prepare_database(
+    connection: Any,
+    profile: CiProfile,
+    *,
+    probing: Callable[..., str] = authentication.probe,
+) -> None:
     """On the new database, in autocommit: extensions, then the bootstrap role
-    loses its password so no later step can sign in with it."""
+    loses its password, and signing in with the old one is shown to fail."""
     verify.verify_target(connection, profile)
     _verify_empty(connection)
+    verify_host_authentication(connection)
     for name, (_, schema) in verify.EXTENSIONS.items():
         run(connection, f"CREATE EXTENSION {name} WITH SCHEMA {schema}")
     run(connection, "REVOKE CREATE ON SCHEMA public FROM PUBLIC")
     verify.verify_extensions(connection)
     run(connection, f"ALTER ROLE {BOOTSTRAP_ROLE} PASSWORD NULL")
+    url = profile.url()
+    authentication.require_signed_in(probing, url, TESTER_ROLE, profile.passwords[TESTER_ROLE])
+    authentication.require_refused(
+        probing, url, BOOTSTRAP_ROLE, password=profile.passwords[BOOTSTRAP_ROLE]
+    )

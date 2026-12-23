@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 from tests import isolation
-from tests.ci_database import boundary, cleanup, sessions
+from tests.ci_database import authentication, boundary, cleanup, sessions
 
 MANIFEST = Path(__file__).with_name("manifest.txt")
 DATABASE_FIXTURES = frozenset({"db_session", "embedding_db_session"})
@@ -78,6 +78,21 @@ def outcome_problems(selected: int, passed: int, not_passed: Sequence[str]) -> l
     return problems
 
 
+def _preflight() -> None:
+    """Nothing is collected, let alone run, until both checks pass."""
+    env = isolation.guard_environment()
+    try:
+        boundary.verify_boundary(env)
+    except boundary.BoundaryError as exc:
+        raise pytest.UsageError(f"the test process is not isolated: {exc}") from None
+    try:
+        authentication.preflight(env)
+    except authentication.AuthenticationError as exc:
+        raise pytest.UsageError(f"authentication preflight failed: {exc}") from None
+    except Exception as exc:  # noqa: BLE001 - only the type is safe to show
+        raise pytest.UsageError(f"authentication preflight failed: {type(exc).__name__}") from None
+
+
 def _eligible(item: Any) -> bool:
     marked = item.get_closest_marker("requires_database") is not None
     return is_eligible(item.fixturenames, database_marker=marked)
@@ -106,10 +121,7 @@ class Suite:
     def pytest_sessionstart(self, session: pytest.Session) -> None:
         if session.config.option.collectonly:
             return
-        try:
-            boundary.verify_boundary(isolation.guard_environment())
-        except boundary.BoundaryError as exc:
-            raise pytest.UsageError(f"the test process is not isolated: {exc}") from None
+        _preflight()
 
     def pytest_runtest_logreport(self, report: Any) -> None:
         if report.skipped or hasattr(report, "wasxfail"):
@@ -126,7 +138,8 @@ class Suite:
         passed = len(self.passed - set(self.not_passed))
         problems = outcome_problems(len(self.selected), passed, self.not_passed)
         problems += _leftover_rows()
-        print(f"\nevidence: tests_selected={len(self.selected)}")
+        print("\nevidence: authentication_preflight=passed")  # or no test would have run
+        print(f"evidence: tests_selected={len(self.selected)}")
         print(f"evidence: tests_passed={passed}")
         print(f"evidence: tests_skipped={len(set(self.not_passed))}")
         if problems:

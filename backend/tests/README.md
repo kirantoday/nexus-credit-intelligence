@@ -133,7 +133,7 @@ cleanup.
 ## Database suite on the CI database (Phase 2B.3a; never run)
 
 Workflow source: `docs/proposed/10D-ci-database-tests-workflow.yml.template`
-(inactive). It needs the second container of the **proposed** ADR-023.
+(inactive). Its second container is permitted by ADR-023; running it is not.
 
 **Selection.** A test is eligible only if it asks for a database session and no
 live provider; the set must equal `tests/ci_database/manifest.txt` (347: 326
@@ -152,14 +152,24 @@ zero selection or a row left in the database fails the run.
 read-only checks of server, marker, role limits, versions, revision 0023 and
 grants, on every connection. A refusal fails; it never falls back.
 
-**Isolation.** The test container has no mounts, no Docker socket, no capabilities
-and only loopback; it holds the test role's password and run identifiers. The
-suite refuses to start otherwise (`ci_database/boundary.py`). The migration role
-removes its password before the database leaves the network.
+**Isolation.** The test container has no Docker socket, no capabilities and only
+loopback; its one mount is an in-memory `/tmp` (PDF extraction needs it). It holds
+the test role's password and run identifiers. The runner creates it, verifies the
+effective configuration of both containers (`ci_database/container_check.py`) and
+only then starts it; the suite also checks itself (`boundary.py`).
 
-**Data.** Synthetic and created by the tests. Tests roll back; the six concurrency
-tests commit, run last and delete the rows they created
-(`ci_database/cleanup.py`). One fresh database per run.
+**Sign-in refusals.** Provisioning requires every network rule to demand SCRAM.
+After each privileged password is removed, signing in with the old one must fail.
+Before any test, from the test container, the test role must sign in using SCRAM
+and both privileged roles must be refused with no password and with a wrong one
+(`ci_database/authentication.py`). Outcomes come from libpq's authentication
+state, not message text; anything unclear fails.
+
+**Data.** Synthetic and created by the tests. Tests roll back, and a test that
+ends its outer transaction fails. The six concurrency tests commit and run last;
+each must start from an empty database and restore it, or it and the later ones
+fail (`ci_database/cleanup.py`). This is for one disposable, serial run only, never
+a shared or populated database. One fresh database per run.
 
 **Expect first-run failures.** Many tests were written against a populated shared
 database, and the preconditions added in Phase 2B.3a have not run anywhere.

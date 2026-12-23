@@ -1,0 +1,17 @@
+# Read by BuildKit for Dockerfile.tests only; the application image is unaffected.
+# Everything is excluded, then the named inputs are allowed back.
+*
+!pyproject.toml
+!alembic.ini
+!app
+!alembic
+!eval
+!tests
+**/.env
+**/.env.*
+**/.git
+**/__pycache__
+**/*.pyc
+**/.venv
+**/*.pem
+**/*.key

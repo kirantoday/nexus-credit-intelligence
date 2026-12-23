@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from sqlalchemy import Table
 from sqlalchemy.sql.dml import Delete, Update
 
 from app.db.base import NEXUS_SCHEMA, Base
@@ -25,6 +26,7 @@ from tests.unit.ci_database_support import (
     BOOTSTRAP_PASSWORD,
     MIGRATOR_PASSWORD,
     TESTER_PASSWORD,
+    FakeAuthentication,
     FakeServer,
     ci_environment,
 )
@@ -196,7 +198,13 @@ def test_the_migration_role_removes_its_own_password(
     server.revision = "0023"
     engine = _Engine()
     engine.server = server
-    assert run.main(["retire"], engine_factory=engine.factory, env=ci_environment("migrate")) == 0
+    server.authentication = signing_in = FakeAuthentication()
+    code = run.main(
+        ["retire"], engine_factory=engine.factory, env=ci_environment("migrate"), probing=signing_in
+    )
+    assert code == 0 and signing_in.passwords["nexus_ci_migrator"] is None
+    # Tried without a password and with the retired one.
+    assert signing_in.attempts == [("nexus_ci_migrator", False), ("nexus_ci_migrator", True)]
     assert server.writes() == ["ALTER ROLE nexus_ci_migrator PASSWORD NULL"]
     assert MIGRATOR_PASSWORD not in capsys.readouterr().out
 
@@ -208,7 +216,8 @@ _PROC = {
     "NoNewPrivs:\t1\n",
     "/proc/net/route": "Iface\tDestination\tGateway\n",
     "/proc/net/ipv6_route": "00000000000000000000000000000001 80 0 0 0 0 0 0 0 lo\n",
-    "/proc/mounts": "overlay / overlay ro,relatime 0 0\ntmpfs /tmp tmpfs rw 0 0\n",
+    "/proc/mounts": "overlay / overlay ro,relatime 0 0\n"
+    "tmpfs /tmp tmpfs rw,nosuid,nodev,noexec 0 0\n",
 }
 
 
@@ -236,7 +245,10 @@ def test_the_reviewed_container_satisfies_the_boundary() -> None:
         ({"self_status": "Uid:\t1\t1\t1\t1\nCapEff:\t0\nNoNewPrivs:\t0\n"}, "escalation"),
         ({"net_route": "Iface\neth0\t00000000\t010011AC\n"}, "IPv4"),
         ({"net_ipv6_route": "00 00 eth0\n"}, "IPv6"),
-        ({"mounts": "overlay / overlay rw 0 0\n"}, "writable"),
+        ({"mounts": _PROC["/proc/mounts"].replace("overlay ro", "overlay rw")}, "writable"),
+        ({"mounts": "overlay / overlay ro 0 0\n"}, "/tmp is not"),
+        ({"mounts": _PROC["/proc/mounts"].replace(",noexec", "")}, "/tmp allows"),
+        ({"mounts": _PROC["/proc/mounts"] + "shm /dev/shm tmpfs rw 0 0\n"}, "shared memory"),
     ],
 )
 def test_each_missing_restriction_is_reported(kwargs: dict[str, Any], reason: str) -> None:
@@ -372,14 +384,18 @@ class _Rows:
 
     def execute(self, statement: Any) -> Any:
         if isinstance(statement, Delete | Update):
+            assert isinstance(statement.table, Table)
             assert statement.table.schema == NEXUS_SCHEMA and statement.whereclause is not None
             kind = "delete" if isinstance(statement, Delete) else "update"
-            self.changes.append((kind, str(statement.table).split(".")[-1]))
+            self.changes.append((kind, statement.table.name))
             return []
         return iter(self.data.get(str(statement.selected_columns[0]).split(".")[-2], set()))
 
     def commit(self) -> None:
         self.changes.append(("commit", ""))
+
+    def rollback(self) -> None:
+        return None
 
 
 def test_only_rows_created_since_the_snapshot_are_removed_children_first() -> None:
@@ -421,3 +437,77 @@ def test_an_uncheckable_database_is_reported_without_driver_text(
 ) -> None:
     monkeypatch.setattr(sessions, "verified_engine", lambda env: _failing())
     assert selection._leftover_rows() == ["leftover rows could not be checked (RuntimeError)"]
+
+
+# --- restoration around a committing test -----------------------------------------------------
+
+
+@pytest.fixture
+def clean_latch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cleanup, "_dirty", [])
+
+
+def test_a_committing_test_leaves_the_baseline_and_releases_first(clean_latch: None) -> None:
+    session = _Rows()
+    session.data = {"issuer": {(1,)}}
+    order: list[str] = []
+
+    def release() -> None:
+        order.append("released")
+        session.data = {"issuer": {(1,)}}  # what the delete would leave
+
+    with cleanup.restored(session, require_empty=False, release=release):
+        session.data = {"issuer": {(1,), (2,)}}
+    assert order == ["released"] and cleanup._dirty == []
+
+
+def test_leftover_rows_fail_the_test_and_every_later_one(clean_latch: None) -> None:
+    session = _Rows()  # its deletes change nothing, so the new row remains
+    with pytest.raises(cleanup.CleanupError, match="not restored in issuer"):
+        with cleanup.restored(session, require_empty=True):
+            session.data = {"issuer": {(2,)}}
+    with pytest.raises(cleanup.CleanupError, match="earlier test"):
+        with cleanup.restored(_Rows(), require_empty=True):
+            raise AssertionError("must not run")
+
+
+def test_an_unclean_baseline_stops_the_test_before_it_runs(clean_latch: None) -> None:
+    session = _Rows()
+    session.data = {"issuer": {(9,)}}
+    with pytest.raises(cleanup.CleanupError, match="baseline"):
+        with cleanup.restored(session, require_empty=True):
+            raise AssertionError("must not run")
+    assert not [c for c in session.changes if c[0] == "delete"]
+
+
+def test_a_cleanup_failure_keeps_the_original_failure(clean_latch: None) -> None:
+    def broken() -> None:
+        raise ConnectionError("driver text")
+
+    with pytest.raises(cleanup.CleanupError, match="ConnectionError") as raised:
+        with cleanup.restored(_Rows(), require_empty=True, release=broken):
+            raise KeyError("the test's own failure")
+    assert isinstance(raised.value.__cause__, ConnectionError)
+    assert isinstance(raised.value.__cause__.__context__, KeyError)
+    assert "driver text" not in str(raised.value)
+
+
+def test_a_test_that_ends_its_outer_transaction_is_reported() -> None:
+    opened: list[_Transaction] = []
+
+    class Recording(_Engine):
+        def connect(self) -> _Connection:
+            connection = super().connect()
+
+            class Watched(_Connection):
+                def begin(self) -> _Transaction:
+                    opened.append(super().begin())
+                    return opened[-1]
+
+            return Watched(self.server, connection.log)
+
+    generator = _open(Recording(), ci_environment("verify"))
+    next(generator)
+    opened[-1].is_active = False  # as a stray commit would leave it
+    with pytest.raises(sessions.verify.CiVerificationError, match="isolation was broken"):
+        generator.close()

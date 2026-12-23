@@ -37,7 +37,9 @@ from app.repositories import (
     document_embedding_job_repository,
 )
 from app.services.document_embedding_service import SqlJobStore
+from tests import isolation
 from tests.ci_database import cleanup
+from tests.ci_database import sessions as ci_sessions
 from tests.integration.embedding_db_guard import embedding_db_session  # noqa: F401
 from tests.integration.test_document_chunk_repository import (
     _chunk_create,
@@ -136,53 +138,54 @@ def queue(embedding_db_session: Session) -> Iterator[_Queue]:  # noqa: F811
     spec = EmbeddingModelSpec("fake", model, "fake-1", _DIM)
     seed = Session(bind=engine, autoflush=False)
     sessions: list[Session] = []
-    before = cleanup.snapshot(seed)
-    seed.rollback()
-    try:
-        issuer = _seed_issuer(seed)
-        document = _seed_research_document(seed, issuer.id)
-        extraction_id = _seed_current_extraction(seed, document.id)
-        chunk = document_chunk_repository.create_chunks(
-            seed,
-            [
-                _chunk_create(
-                    extraction_id=extraction_id,
-                    document_id=document.id,
-                    issuer_id=document.issuer_id,
-                    index=0,
-                    content="Synthetic passage for the concurrency tests.",
-                )
-            ],
-        )[0]
-        job = document_embedding_job_repository.create_pending(
-            seed,
-            DocumentEmbeddingJobCreate(
-                research_document_id=document.id,
-                document_extraction_id=extraction_id,  # type: ignore[arg-type]
-                embedding_provider=spec.provider,
-                embedding_model=spec.model_id,
-                embedding_model_version=spec.model_version,
-                dimension=_DIM,
-            ),
-        )
-        seed.commit()
-        yield _Queue(
-            engine,
-            spec,
-            job.id,
-            document.id,
-            extraction_id,  # type: ignore[arg-type]
-            chunk.id,
-            sessions,
-        )
-    finally:
-        # Release every lock before deleting.
+
+    def release() -> None:
         for session in sessions:
             connection = session.get_bind()
             session.close()
             connection.close()  # type: ignore[union-attr]
-        seed.rollback()
-        cleanup.remove_new_rows(seed, before)
+
+    # The disposable CI database starts empty; another disposable target may not.
+    empty = ci_sessions.requested(isolation.guard_environment())
+    try:
+        with cleanup.restored(seed, require_empty=empty, release=release):
+            issuer = _seed_issuer(seed)
+            document = _seed_research_document(seed, issuer.id)
+            extraction_id = _seed_current_extraction(seed, document.id)
+            chunk = document_chunk_repository.create_chunks(
+                seed,
+                [
+                    _chunk_create(
+                        extraction_id=extraction_id,
+                        document_id=document.id,
+                        issuer_id=document.issuer_id,
+                        index=0,
+                        content="Synthetic passage for the concurrency tests.",
+                    )
+                ],
+            )[0]
+            job = document_embedding_job_repository.create_pending(
+                seed,
+                DocumentEmbeddingJobCreate(
+                    research_document_id=document.id,
+                    document_extraction_id=extraction_id,  # type: ignore[arg-type]
+                    embedding_provider=spec.provider,
+                    embedding_model=spec.model_id,
+                    embedding_model_version=spec.model_version,
+                    dimension=_DIM,
+                ),
+            )
+            seed.commit()
+            yield _Queue(
+                engine,
+                spec,
+                job.id,
+                document.id,
+                extraction_id,  # type: ignore[arg-type]
+                chunk.id,
+                sessions,
+            )
+    finally:
         seed.close()
 
 

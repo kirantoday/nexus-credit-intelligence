@@ -24,7 +24,7 @@ from sqlalchemy.pool import NullPool
 
 from app.repositories import embedding_schema_repository
 from tests import isolation
-from tests.ci_database import migrate, provision, verify
+from tests.ci_database import authentication, migrate, provision, verify
 from tests.ci_database.profile import MIGRATOR_ROLE, CiProfile, CiProfileRefusal, load_profile
 from tests.ci_database.verify import CiVerificationError
 from tests.integration.embedding_db_guard import GuardRefusal
@@ -42,7 +42,9 @@ def _engine(factory: Callable[..., Any], url: URL, *, search_path: str = "", **k
     )
 
 
-def _provision(profile: CiProfile, factory: Callable[..., Any]) -> None:
+def _provision(
+    profile: CiProfile, factory: Callable[..., Any], probing: Callable[..., str]
+) -> None:
     maintenance = profile.url(provision.MAINTENANCE_DATABASE)
     with isolation.permitted_database(maintenance):
         engine = _engine(factory, maintenance, isolation_level="AUTOCOMMIT")
@@ -52,18 +54,22 @@ def _provision(profile: CiProfile, factory: Callable[..., Any]) -> None:
     with isolation.permitted_database(profile.url()):
         engine = _engine(factory, profile.url(), isolation_level="AUTOCOMMIT")
         with engine.connect() as connection:
-            provision.prepare_database(connection, profile)
+            provision.prepare_database(connection, profile, probing=probing)
 
 
-def _retire(profile: CiProfile, factory: Callable[..., Any]) -> None:
-    """The migration role removes its own password, so nothing left on the
-    runner can sign in as it."""
+def _retire(profile: CiProfile, factory: Callable[..., Any], probing: Callable[..., str]) -> None:
+    """The migration role removes its own password, then shows that neither no
+    password nor the old one signs in. The open session is the positive control."""
     with isolation.permitted_database(profile.url()):
         engine = _engine(factory, profile.url(), isolation_level="AUTOCOMMIT")
         with engine.connect() as connection:
             verify.verify_target(connection, profile)
             verify.verify_revision(connection, "0023")
             verify.run(connection, f"ALTER ROLE {MIGRATOR_ROLE} PASSWORD NULL")
+            authentication.require_refused(
+                probing, profile.url(), MIGRATOR_ROLE, password=profile.passwords[MIGRATOR_ROLE]
+            )
+            verify.verify_server(connection, profile, database=profile.database)
 
 
 def _verify(profile: CiProfile, factory: Callable[..., Any]) -> list[str]:
@@ -97,6 +103,7 @@ def main(
     *,
     engine_factory: Callable[..., Any] | None = None,
     env: dict[str, str] | None = None,
+    probing: Callable[..., str] = authentication.probe,
 ) -> int:
     parser = argparse.ArgumentParser(prog="tests.ci_database.run")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -112,18 +119,18 @@ def main(
         isolation.install()
         evidence: list[str] = []
         if args.command == "provision":
-            _provision(profile, factory)
+            _provision(profile, factory, probing)
         elif args.command == "verify":
             evidence = _verify(profile, factory)
         elif args.command == "retire":
-            _retire(profile, factory)
+            _retire(profile, factory, probing)
         else:
             with isolation.permitted_database(profile.url()):
                 migrate.run_stage(_engine(factory, profile.url()), profile, args.stage)
     except CiProfileRefusal as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
-    except (CiVerificationError, GuardRefusal) as exc:
+    except (CiVerificationError, GuardRefusal, authentication.AuthenticationError) as exc:
         print(f"verification failed: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001 - driver messages quote SQL and targets

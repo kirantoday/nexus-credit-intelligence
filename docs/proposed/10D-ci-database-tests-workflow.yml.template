@@ -2,8 +2,8 @@
 # docs/proposed/ it is inactive: GitHub Actions reads only .github/workflows/*.yml.
 # The bootstrap-only source beside it is kept unchanged as the record of 2B.2b.
 #
-# It may not be activated until the maintainer accepts ADR-023 (the second,
-# non-database container) and one execution is separately authorized:
+# ADR-023 permits the second, non-database container. It does not permit activating
+# this or running it: one execution must be separately authorized.
 #   1. Take the reviewed commit <sha> (full 40 characters).
 #   2. Create branch ci-database/<sha> from it.
 #   3. In ONE non-merge commit, copy this file unchanged to
@@ -98,7 +98,8 @@ jobs:
 
       - name: Check the reviewed test selection before any database exists
         id: selection
-        run: docker run --rm --network none --read-only --tmpfs /tmp nexus-ci-tests --collect-only
+        # On the runner, with no credential yet. The test container repeats it.
+        run: python -m tests.ci_database.suite --collect-only
 
       - name: Generate throwaway credentials and run identity
         run: |
@@ -202,23 +203,21 @@ jobs:
           networks="$(docker inspect --format '{{len .NetworkSettings.Networks}}' nexus-ci-db)"
           [ "$networks" = "0" ]
 
-      - name: Run the database tests as the restricted role
-        id: tests
-        timeout-minutes: 15
+      - name: Create the restricted test container without starting it
+        id: create
         run: |
           set -euo pipefail
           NEXUS_CI_TESTER_PASSWORD="$(cat "$RUNNER_TEMP/nexus-ci/tester")"
           export NEXUS_CI_TESTER_PASSWORD
           rm "$RUNNER_TEMP/nexus-ci/tester"
-          # Output of the tests must not be able to issue workflow commands.
-          token="$(openssl rand -hex 16)"
-          echo "::stop-commands::$token"
-          status=0
-          # No mount of any kind. Variables are passed by name, never on the command line.
-          docker run --name nexus-ci-tests \
-            --network container:nexus-ci-db \
+          database="$(docker inspect --format '{{.Id}}' nexus-ci-db)"
+          # Variables are passed by name, never on the command line. The one mount
+          # is the approved in-memory /tmp (ADR-023).
+          docker create --name nexus-ci-tests \
+            --network "container:$database" \
             --user 65534:65534 \
-            --read-only --tmpfs /tmp:rw,size=512m \
+            --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
+            --ipc none \
             --cap-drop ALL \
             --security-opt no-new-privileges \
             --pids-limit 512 \
@@ -230,7 +229,38 @@ jobs:
             --env NEXUS_CI_DB_HOST --env NEXUS_CI_DB_PORT --env NEXUS_CI_DB_NAME \
             --env NEXUS_CI_DB_CONFIRM --env NEXUS_CI_DB_MARKER --env NEXUS_CI_SERVER_NONCE \
             --env NEXUS_CI_TESTER_PASSWORD \
-            nexus-ci-tests | tee "$RUNNER_TEMP/nexus-ci-tests.txt" || status=$?
+            nexus-ci-tests > /dev/null
+
+      - name: Verify both containers before anything is released
+        id: inspect
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/nexus-inspect"
+          mkdir "$dir"
+          # The raw files hold environment values: never printed, always removed.
+          docker image inspect nexus-ci-tests > "$dir/image.json"
+          docker inspect nexus-ci-tests > "$dir/container.json"
+          docker inspect nexus-ci-db > "$dir/database.json"
+          docker exec nexus-ci-db cat /proc/net/route > "$dir/route"
+          docker exec nexus-ci-db cat /proc/net/ipv6_route > "$dir/ipv6_route"
+          status=0
+          python -m tests.ci_database.container_check "$dir" \
+            | tee "$RUNNER_TEMP/nexus-ci-containers.txt" || status=$?
+          rm -rf "$dir"
+          exit "$status"
+
+      - name: Run the database tests as the restricted role
+        id: tests
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          # Output of the tests must not be able to issue workflow commands.
+          token="$(openssl rand -hex 16)"
+          echo "::stop-commands::$token"
+          status=0
+          # Starts the container that was just verified, by its name.
+          docker start --attach nexus-ci-tests | tee "$RUNNER_TEMP/nexus-ci-tests.txt" || status=$?
           echo "::$token::"
           exit "$status"
 
@@ -243,7 +273,7 @@ jobs:
           set -euo pipefail
           docker rm --force --volumes nexus-ci-tests > /dev/null 2>&1 || true
           docker rm --force --volumes nexus-ci-db > /dev/null 2>&1 || true
-          rm -rf "$RUNNER_TEMP/nexus-ci"
+          rm -rf "$RUNNER_TEMP/nexus-ci" "$RUNNER_TEMP/nexus-inspect"
           left="$(docker ps --all --quiet --filter 'name=^nexus-ci-(db|tests)$')"
           [ -z "$left" ]
 
@@ -265,6 +295,8 @@ jobs:
             selection=${{ steps.selection.outcome }}
             retire=${{ steps.retire.outcome }}
             isolate=${{ steps.isolate.outcome }}
+            create=${{ steps.create.outcome }}
+            inspect=${{ steps.inspect.outcome }}
             tests=${{ steps.tests.outcome }}
             disposal=${{ steps.dispose.outcome }}
         run: |
@@ -280,7 +312,8 @@ jobs:
           read -r -a stages <<< "$STAGES"
           # Present only if every verification passed.
           # The stage outcomes above are authoritative; these lines are detail.
-          for file in "$RUNNER_TEMP/nexus-ci-evidence.txt" "$RUNNER_TEMP/nexus-ci-tests.txt"; do
+          for file in "$RUNNER_TEMP/nexus-ci-evidence.txt" "$RUNNER_TEMP/nexus-ci-containers.txt" \
+            "$RUNNER_TEMP/nexus-ci-tests.txt"; do
             if [ -f "$file" ]; then
               while read -r label value; do
                 if [ "$label" = "evidence:" ]; then facts+=("$value"); fi

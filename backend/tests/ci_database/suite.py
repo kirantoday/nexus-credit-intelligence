@@ -18,6 +18,8 @@ def arguments(extra: Sequence[str] = ()) -> list[str]:
         "tests.ci_database.selection",
         "--ci-database-suite",
         "--tb=short",
+        # Capture in memory; only what the tests themselves need is written to /tmp.
+        "--capture=sys",
         "-q",
         *extra,
         "tests/integration",

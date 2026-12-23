@@ -67,6 +67,14 @@ def boundary_problems(
         root = [f for f in (x.split() for x in read("/proc/mounts").splitlines()) if f[1] == "/"]
         if not root or "ro" not in root[-1][3].split(","):
             problems.append("the root filesystem is writable")
+        points = {f[1]: f for f in (x.split() for x in read("/proc/mounts").splitlines())}
+        temporary = points.get("/tmp")
+        if temporary is None or temporary[2] != "tmpfs":
+            problems.append("/tmp is not the in-memory filesystem")
+        elif not {"noexec", "nosuid", "nodev"} <= set(temporary[3].split(",")):
+            problems.append("/tmp allows execution, set-id or devices")
+        if "/dev/shm" in points:
+            problems.append("shared memory is mounted")
     except (OSError, KeyError, ValueError, IndexError):
         problems.append("the process boundary could not be inspected")
     return problems

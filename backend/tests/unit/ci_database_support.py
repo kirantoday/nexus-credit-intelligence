@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from tests.ci_database import provision, verify
+from tests.ci_database import authentication, provision, verify
 from tests.ci_database.profile import BOOTSTRAP_ROLE, TESTER_ROLE, CiProfile
 
 MARKER = "nexus-disposable:" + "A1" * 16
@@ -52,6 +52,39 @@ def ci_environment(purpose: str = "migrate", /, **changes: str | None) -> dict[s
         else:
             env[name] = value
     return env
+
+
+class FakeAuthentication:
+    """A server's sign-in behaviour: SCRAM by default, `trust` to show that a
+    permissive server is caught, `down` for one that cannot be reached."""
+
+    def __init__(self) -> None:
+        self.passwords: dict[str, str | None] = {
+            BOOTSTRAP_ROLE: BOOTSTRAP_PASSWORD,
+            "nexus_ci_migrator": MIGRATOR_PASSWORD,
+            TESTER_ROLE: TESTER_PASSWORD,
+        }
+        self.method = "scram"
+        self.down = False
+        self.attempts: list[tuple[str, bool]] = []
+
+    def __call__(
+        self, url: Any, *, role: str, password: str | None, require_scram: bool = False
+    ) -> str:
+        self.attempts.append((role, password is not None))
+        if self.down:
+            return authentication.UNAVAILABLE
+        if self.method == "trust":
+            return authentication.UNAVAILABLE if require_scram else authentication.CONNECTED
+        if password is None:
+            return authentication.PASSWORD_REQUIRED
+        if password == self.passwords[role]:
+            return authentication.CONNECTED
+        return authentication.PASSWORD_REJECTED
+
+    def observe(self, sql: str) -> None:
+        if sql.startswith("ALTER ROLE") and sql.endswith("PASSWORD NULL"):
+            self.passwords[sql.split()[2]] = None
 
 
 class Result:
@@ -104,6 +137,10 @@ class FakeServer:
         self.public_objects = 0
         # Answers the worker preflight's catalog queries, when a test sets one.
         self.catalog: Any = None
+        self.authentication: FakeAuthentication | None = None
+        self.hba = [("local", "trust", ""), ("host", "scram-sha-256", "")]
+        self.login_roles = [BOOTSTRAP_ROLE, "nexus_ci_migrator", TESTER_ROLE]
+        self.assumable: list[str] = []
         self.revision: str | None = None
         self.extra_tables: set[str] = set()
         self.tester_can: set[str] = set()
@@ -117,6 +154,8 @@ class FakeServer:
     def execute(self, clause: Any, params: dict[str, Any] | None = None) -> Result:
         sql, params = str(clause), params or {}
         self.statements.append(sql)
+        if self.authentication is not None:
+            self.authentication.observe(sql)
         if self.fail_on and sql.startswith(self.fail_on):
             raise RuntimeError("injected failure")
         if self.catalog is not None and "pg_catalog." in sql:
@@ -140,6 +179,9 @@ class FakeServer:
             verify.TABLES_SQL: [(t,) for t in tables],
             verify.REVISION_SQL: [(self.revision,)],
             provision.SERVER_AGE_SQL: [(self.age,)],
+            provision.HBA_SQL: list(self.hba),
+            authentication.LOGIN_ROLES_SQL: [(r,) for r in self.login_roles],
+            authentication.ASSUMABLE_ROLES_SQL: [(r,) for r in self.assumable],
             provision.DATABASES_SQL: [(d,) for d in self.databases],
             provision.ROLES_SQL: [(r,) for r in self.roles],
         }

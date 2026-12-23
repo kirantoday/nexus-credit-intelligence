@@ -89,8 +89,11 @@ def open_session(
                 yield session
             finally:
                 session.close()
-                if transaction.is_active:
-                    transaction.rollback()
+                if not transaction.is_active:
+                    # Something committed or closed the outer transaction, so
+                    # the test's writes may have survived it.
+                    raise verify.CiVerificationError("the test's isolation was broken")
+                transaction.rollback()
         finally:
             connection.close()
 
