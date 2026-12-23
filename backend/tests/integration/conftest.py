@@ -1,177 +1,126 @@
-"""Fixtures for integration tests that hit the real, shared Supabase project.
+"""Fixtures for integration tests.
 
-No SQLite anywhere, ever (CLAUDE.md) — integration tests for repositories run
-against the live `nexus` schema when DATABASE_URL is configured, and are
-skipped (not failed) otherwise, matching the KI-001 gating pattern already
-established for Alembic. Each test runs inside its own transaction that is
-always rolled back, so nothing persists in `nexus` between test runs.
+No SQLite anywhere (CLAUDE.md). Nothing here reaches a database or a provider by
+default: `db_session` (root `conftest.py`) requires the disposable-database
+contract in `tests/database_guard.py`, and each live-provider fixture requires
+that provider to be named in NEXUS_ALLOW_LIVE_PROVIDER_TESTS, with dedicated
+`NEXUS_TEST_*` credentials. See `backend/tests/README.md`.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 
 import pytest
-from sqlalchemy import Engine, create_engine
-from sqlalchemy.orm import Session, sessionmaker
 
-from app.ai.factory import LLMConfigurationError, get_llm_provider
+from app.ai.factory import get_llm_provider
 from app.ai.providers.base import LLMProvider
-from app.config import get_settings
+from app.config import Settings
 from app.core.types import DataClassification, ProviderName, TransformationType
-from app.db.base import NEXUS_SCHEMA
 from app.domain.provenance import ProvenanceCreate
 from app.providers.base.http_client import ThrottledHttpClient
 from app.providers.courtlistener.client import build_http_client
+from tests import isolation
+
+USER_AGENT_ENV = "NEXUS_TEST_HTTP_USER_AGENT"
 
 
-@pytest.fixture(scope="session")
-def db_engine() -> Iterator[Engine]:
-    settings = get_settings()
-    if not settings.database_url:
-        pytest.skip("DATABASE_URL not configured; skipping integration tests")
-    engine = create_engine(
-        settings.database_url,
-        connect_args={
-            "options": f"-c search_path={NEXUS_SCHEMA},public",
-            # Same fix as app/db/session.py (Milestone 4): Supabase's pooled
-            # connection string runs pgbouncer in transaction-pooling mode,
-            # which is incompatible with psycopg3's server-side prepared
-            # statement cache. This fixture builds its own engine separate
-            # from the app's, so it needed the identical fix independently —
-            # without it, a long test run can hit the same intermittent
-            # InvalidSqlStatementName/DuplicatePreparedStatement errors.
-            "prepare_threshold": None,
-        },
-    )
-    yield engine
-    engine.dispose()
-
-
-@pytest.fixture
-def db_session(db_engine: Engine) -> Iterator[Session]:
-    connection = db_engine.connect()
-    transaction = connection.begin()
-    # `join_transaction_mode="create_savepoint"` (SQLAlchemy's documented
-    # recipe for test suites — see "Joining a Session into an External
-    # Transaction") lets code under test call `session.commit()` (Milestone
-    # 6.5's `filing_monitor_service`, which manages its own per-issuer commit
-    # boundaries) without ending the outer transaction: each commit
-    # releases/reopens a SAVEPOINT instead, so the final rollback below still
-    # discards everything. Every pre-existing test here never calls
-    # commit() itself (this project's flush-not-commit repository
-    # convention), so this is purely additive — no change to their behavior.
-    session_factory = sessionmaker(
-        bind=connection, autoflush=False, join_transaction_mode="create_savepoint"
-    )
-    session = session_factory()
+@contextmanager
+def live_provider(provider: str, *required: str) -> Iterator[dict[str, str]]:
+    """Skip when the provider was not requested; fail when it was requested
+    with unsafe or incomplete settings."""
+    access = isolation.provider_access(provider, os.environ, *required)
+    refusal = None
     try:
-        yield session
+        values = access.__enter__()
+    except isolation.ProviderSkip as exc:
+        pytest.skip(str(exc))
+    except isolation.ProviderRefusal as exc:
+        refusal = str(exc)
+    if refusal is not None:
+        pytest.fail(f"live provider tests refused: {refusal}", pytrace=False)
+    try:
+        yield values
     finally:
-        session.close()
-        # A failed flush() (e.g. a CHECK constraint violation) triggers
-        # SQLAlchemy's own implicit rollback, which also ends this outer,
-        # externally-begun transaction — rolling back an already-inactive
-        # Transaction emits a SAWarning, so only do it if still needed.
-        if transaction.is_active:
-            transaction.rollback()
-        connection.close()
+        access.__exit__(None, None, None)
 
 
 @pytest.fixture
 def sec_http_client() -> Iterator[ThrottledHttpClient]:
-    """A real HTTP client for live SEC EDGAR calls, skipped gracefully if
-    SEC_USER_AGENT isn't configured — same gating pattern as `db_engine`."""
-    settings = get_settings()
-    if not settings.sec_user_agent:
-        pytest.skip("SEC_USER_AGENT not configured; skipping live SEC EDGAR test")
-    client = ThrottledHttpClient(user_agent=settings.sec_user_agent)
-    try:
-        yield client
-    finally:
-        client.close()
+    """Live SEC EDGAR client. Needs `sec` in NEXUS_ALLOW_LIVE_PROVIDER_TESTS."""
+    with live_provider("sec", USER_AGENT_ENV) as values:
+        client = ThrottledHttpClient(user_agent=values[USER_AGENT_ENV])
+        try:
+            yield client
+        finally:
+            client.close()
 
 
 @pytest.fixture
 def openfigi_http_client() -> Iterator[ThrottledHttpClient]:
-    """A real HTTP client for live OpenFIGI calls. OpenFIGI doesn't require a
-    descriptive User-Agent the way SEC does, but reuses the same configured
-    identifier for consistency; skipped gracefully if unconfigured.
+    """Live OpenFIGI client. Needs `openfigi` authorized.
 
     OpenFIGI's unauthenticated tier has a materially tighter rate limit than
     SEC EDGAR's — a real live 429 was hit running this module's four tests
-    back-to-back at the base 0.15s throttle. A longer interval avoids it;
-    `X-OPENFIGI-APIKEY` is attached automatically once `OPENFIGI_API_KEY` is
-    configured, which raises the real limit substantially.
+    back-to-back at the base 0.15s throttle. A longer interval avoids it; the
+    optional NEXUS_TEST_OPENFIGI_API_KEY raises the limit substantially.
     """
-    settings = get_settings()
-    if not settings.sec_user_agent:
-        pytest.skip("SEC_USER_AGENT not configured; skipping live OpenFIGI test")
-    extra_headers = (
-        {"X-OPENFIGI-APIKEY": settings.openfigi_api_key} if settings.openfigi_api_key else None
-    )
-    client = ThrottledHttpClient(
-        user_agent=settings.sec_user_agent, min_interval_seconds=6.0, extra_headers=extra_headers
-    )
-    try:
-        yield client
-    finally:
-        client.close()
+    with live_provider("openfigi", USER_AGENT_ENV) as values:
+        key = os.environ.get("NEXUS_TEST_OPENFIGI_API_KEY", "").strip()
+        client = ThrottledHttpClient(
+            user_agent=values[USER_AGENT_ENV],
+            min_interval_seconds=6.0,
+            extra_headers={"X-OPENFIGI-APIKEY": key} if key else None,
+        )
+        try:
+            yield client
+        finally:
+            client.close()
 
 
 @pytest.fixture
 def fred_http_client() -> Iterator[ThrottledHttpClient]:
-    """A real HTTP client for live FRED calls, skipped gracefully if
-    SEC_USER_AGENT or FRED_API_KEY isn't configured."""
-    settings = get_settings()
-    if not settings.sec_user_agent:
-        pytest.skip("SEC_USER_AGENT not configured; skipping live FRED test")
-    if not settings.fred_api_key:
-        pytest.skip("FRED_API_KEY not configured; skipping live FRED test")
-    client = ThrottledHttpClient(user_agent=settings.sec_user_agent)
-    try:
-        yield client
-    finally:
-        client.close()
+    """Live FRED client. Needs `fred` authorized."""
+    with live_provider("fred", USER_AGENT_ENV, "NEXUS_TEST_FRED_API_KEY") as values:
+        client = ThrottledHttpClient(user_agent=values[USER_AGENT_ENV])
+        try:
+            yield client
+        finally:
+            client.close()
 
 
 @pytest.fixture
 def courtlistener_http_client() -> Iterator[ThrottledHttpClient]:
-    """A real, authenticated HTTP client for live CourtListener calls
-    (Milestone 7), skipped gracefully if `COURTLISTENER_API_TOKEN` isn't
-    configured — same gating pattern as `sec_http_client`."""
-    settings = get_settings()
-    if not settings.courtlistener_api_token:
-        pytest.skip("COURTLISTENER_API_TOKEN not configured; skipping live CourtListener test")
-    client = build_http_client(
-        user_agent="nexus-credit-intelligence-research (tests)",
-        api_token=settings.courtlistener_api_token,
-    )
-    try:
-        yield client
-    finally:
-        client.close()
+    """Live, authenticated CourtListener client. Needs `courtlistener` authorized."""
+    with live_provider("courtlistener", "NEXUS_TEST_COURTLISTENER_API_TOKEN") as values:
+        client = build_http_client(
+            user_agent="nexus-credit-intelligence-research (tests)",
+            api_token=values["NEXUS_TEST_COURTLISTENER_API_TOKEN"],
+        )
+        try:
+            yield client
+        finally:
+            client.close()
 
 
 @pytest.fixture
-def fred_api_key() -> str:
-    settings = get_settings()
-    if not settings.fred_api_key:
-        pytest.skip("FRED_API_KEY not configured; skipping live FRED test")
-    return settings.fred_api_key
+def fred_api_key() -> Iterator[str]:
+    with live_provider("fred", "NEXUS_TEST_FRED_API_KEY") as values:
+        yield values["NEXUS_TEST_FRED_API_KEY"]
 
 
 @pytest.fixture
-def live_llm_provider() -> LLMProvider:
-    """A real `LLMProvider` for live Anthropic calls (Milestone 6.5, PLAN.md
-    24.7), skipped gracefully if `ANTHROPIC_API_KEY`/`LLM_PROVIDER` isn't
-    configured — same gating pattern as `sec_http_client`."""
-    settings = get_settings()
-    try:
-        return get_llm_provider(settings)
-    except LLMConfigurationError:
-        pytest.skip("LLM provider not configured; skipping live AI evidence-review test")
+def live_llm_provider() -> Iterator[LLMProvider]:
+    """A real, billable `LLMProvider`. Needs `anthropic` authorized."""
+    with live_provider("anthropic", "NEXUS_TEST_ANTHROPIC_API_KEY") as values:
+        settings = Settings(
+            llm_provider="anthropic",
+            anthropic_api_key=values["NEXUS_TEST_ANTHROPIC_API_KEY"],
+        )
+        yield get_llm_provider(settings)
 
 
 def reported_public_provenance(**overrides: object) -> ProvenanceCreate:

@@ -153,9 +153,11 @@ def test_list_credit_universe_filters_by_is_synthetic(db_session: Session) -> No
     )
 
     synthetic_rows, _ = repo.list_credit_universe(db_session, is_synthetic=True)
+    assert synthetic_rows  # an empty result would satisfy all() without filtering anything
     assert all(row.security.is_synthetic for row in synthetic_rows)
 
     real_rows, _ = repo.list_credit_universe(db_session, is_synthetic=False)
+    assert real_rows  # an empty result would satisfy all() without filtering anything
     assert all(not row.security.is_synthetic for row in real_rows)
 
 

@@ -320,10 +320,13 @@ def test_search_alert_issuers_matches_name(db_session: Session) -> None:
 def test_search_alert_issuers_excludes_issuers_without_alerts(db_session: Session) -> None:
     unique = str(uuid4())[:8]
     _seed_issuer(db_session, legal_name=f"No Alerts Co {unique}")
+    with_alert = _seed_issuer(db_session, legal_name=f"Alerted Co {unique}")
+    _seed_alert(db_session, issuer_id=with_alert.id)
 
     result = filing_monitor_api_service.search_alert_issuers(db_session, unique)
 
-    assert result.issuers == []
+    # The control proves the search works; only the issuer with an alert matches.
+    assert [issuer.issuer_id for issuer in result.issuers] == [with_alert.id]
 
 
 def test_get_alerts_summary_counts(db_session: Session) -> None:

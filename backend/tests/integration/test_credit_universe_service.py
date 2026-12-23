@@ -29,6 +29,7 @@ from app.repositories import (
 )
 from app.services import credit_universe_service
 from tests.integration.conftest import reported_public_provenance
+from tests.integration.synthetic_fred import seed_synthetic_series
 
 
 def _seed_one_security(
@@ -288,9 +289,12 @@ def test_get_credit_universe_page_universe_member_with_zero_securities_returns_e
 
 
 def test_sofr_benchmarked_row_gets_a_real_benchmark_rate(db_session: Session) -> None:
-    """SOFR is a real, live-synced FRED series (Milestone 5's seed script,
-    see BUILD_LOG.md) — a row referencing it as `benchmark` should be
-    attached the actual latest SOFR observation, not a guess."""
+    """A row whose `benchmark` is SOFR carries the newest SOFR observation, not
+    a guess. The observations are synthetic and rolled back; "real" in the name
+    means a real database query, not live-synced FRED data."""
+    sofr = seed_synthetic_series(
+        db_session, "SOFR", value=Decimal("4.1234"), older_value=Decimal("1.1111")
+    )
     _seed_one_security(
         db_session,
         legal_name="Service Test Issuer Gamma",
@@ -305,10 +309,10 @@ def test_sofr_benchmarked_row_gets_a_real_benchmark_rate(db_session: Session) ->
     assert page.total == 1
     row = page.rows[0]
     assert row.benchmark == "SOFR"
-    assert row.benchmark_rate is not None
-    assert row.benchmark_rate > Decimal(0)
+    assert row.benchmark_rate == sofr.value
     assert row.benchmark_rate_provider is ProviderName.FRED
-    assert row.benchmark_rate_as_of_date is not None
+    assert row.benchmark_rate_as_of_date == sofr.as_of_date
+    assert row.spread == Decimal("4.50")
     # A plain reported fact, not blended with spread into a new number.
     assert row.benchmark_rate != row.spread
 

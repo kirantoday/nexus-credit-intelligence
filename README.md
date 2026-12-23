@@ -160,6 +160,10 @@ cd backend
 ./.venv/Scripts/python -m alembic upgrade head   # migrations (needs DIRECT_DATABASE_URL)
 ```
 
+Tests are offline by default: no database is contacted and no provider is called,
+even with real credentials configured. Database and live-provider tests are
+skipped unless explicitly authorized. See [backend/tests/README.md](backend/tests/README.md).
+
 ---
 
 ## Frontend — local run

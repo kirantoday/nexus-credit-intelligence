@@ -78,9 +78,11 @@ def test_list_research_universes_excludes_watchlists(db_session: Session) -> Non
     was returning every `collection` row regardless of type."""
     watchlist_slug = f"test-watchlist-{uuid4()}"
     _seed_universe(db_session, slug=watchlist_slug, collection_type=CollectionType.WATCHLIST)
+    universe = _seed_universe(db_session, slug=f"universe-listed-{uuid4()}")
 
     universes = research_universe_service.list_research_universes(db_session)
 
+    assert universe.slug in {u.slug for u in universes}  # the listing is not empty
     assert all(u.slug != watchlist_slug for u in universes)
     assert all(u.collection_type != CollectionType.WATCHLIST for u in universes)
 

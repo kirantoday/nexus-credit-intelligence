@@ -1261,3 +1261,139 @@ or, more dangerously, produces a real false positive, revisit the specific
 signal weights and the passing threshold — the underlying architecture
 (`court_docket_matcher` as a pure, independently testable module) is
 designed to make that a parameter change, not a redesign.
+
+---
+
+## ADR-022: A CI-only exception for a disposable PostgreSQL on GitHub-hosted runners
+
+**Date:** 2026-12-22 (acceptance recorded; the date the approval was given is not recorded)
+**Status:** Accepted
+
+**Acceptance basis**
+The repository maintainer's approval was reported by the requesting collaborator.
+No GitHub review, signature or approval reference is recorded here. Acceptance
+covers the exception below. It does not authorize any database run.
+
+**Numbering**
+ADR-021 (document embeddings) is still Proposed in `docs/proposed/` and has not
+been appended to this log.
+
+**Context**
+The offline tests use fakes. They cannot show that the migrations build a database
+from empty, or that locking, `SKIP LOCKED`, advisory locks, partial unique
+indexes, `ON CONFLICT`, `vector` and `pg_trgm` behave as assumed. The only
+existing database is a shared Supabase project serving production and other
+applications (ADR-013); test data or draft schema there is unacceptable,
+including in a separate schema. ADR-001 prohibits local and Dockerized
+PostgreSQL.
+
+**Decision**
+Allow one Dockerized PostgreSQL, only where all of the following hold:
+
+- a GitHub-hosted temporary runner, started by the reviewed workflow;
+- a new instance for each authorized run, on `tmpfs`, published to loopback only;
+- synthetic data only;
+- test-only configuration: no production or application database settings, no
+  repository secrets and no provider credentials;
+- disposal at the end of the job, and with the runner.
+
+Everything else is unchanged: no local PostgreSQL, no Docker Compose database, no
+persistent test database, no SQLite, and Supabase PostgreSQL everywhere the
+application runs. ADR-001 is amended only by this exception. ADR-013 still governs
+every real database; its `nexus` schema rules apply inside the disposable one too,
+and nothing here authorizes a change to the shared project.
+
+**Alternatives Considered**
+- The shared project, or another schema in it — rejected: not isolation.
+- A separate disposable Supabase project — fits the earlier rules and remains the
+  alternative; rejected as primary because it needs stored credentials, a manual
+  lifecycle and possibly cost.
+- A local PostgreSQL or Docker installation — rejected: harder to reproduce and to
+  keep isolated from other local work.
+- A local Supabase stack — rejected: far more services than the database needs.
+- Offline mocks only — rejected: cannot verify database behaviour.
+
+**Tradeoffs**
+The test database is not Supabase: no pooler, different roles, defaults and
+hardware. A check on a real Supabase target is still needed before any production
+rollout. Workflow and environment checks prevent accidents, not a collaborator who
+edits them. Steps of one job share a machine, so role separation does not contain
+hostile code.
+
+**Consequences**
+- Tooling lives in `backend/tests/ci_database/`, with its own safety profile. The
+  existing database guards are unchanged.
+- `PLAN.md` § Database and `CLAUDE.md` name the exception.
+- Each of these still needs its own authorization: activating the workflow and each
+  run; applying draft migrations 0021–0023 (disposable database only); running the
+  integration suite; anything touching production.
+- Removal: delete the workflow and the tooling with its tests. No database or
+  external resource outlives a run.
+
+**Future Revisit Recommendation**
+Revisit the pinned image before every phase that runs it, and the exception itself
+if a disposable Supabase target becomes practical.
+
+---
+
+## ADR-023: A second, non-database container to run the database tests in CI
+
+**Date:** 2026-12-22 (acceptance recorded; the date the approval was given is not recorded)
+**Status:** Accepted
+
+**Acceptance basis**
+The repository maintainer's approval, including the temporary-storage exception
+below, was reported by the requesting collaborator. No GitHub review, signature or
+approval reference is recorded here. It does not authorize activating the workflow
+or running anything.
+
+**Context**
+ADR-022 allows one disposable Dockerized PostgreSQL and anticipates running the
+integration suite, as a separately authorized step. It does not say how the test
+process is isolated. `PLAN.md` keeps every other use of Docker to packaging the
+backend. The bootstrap job shares its runner with Docker access and credential
+files, and database roles do not protect either from code running there.
+
+**Decision**
+For that workflow only, allow one further container that runs pytest:
+
+- built on the runner from a digest-pinned Python base, before any credential
+  exists, containing only named repository directories and test dependencies;
+- not a database, and never used to build or run the application;
+- an unprivileged user, read-only root filesystem, no capabilities, no privilege
+  escalation and no Docker socket;
+- no mount of any kind, with one exception: a single size-limited, memory-backed
+  `tmpfs` at `/tmp` (`noexec`, `nosuid`, `nodev`), discarded with the container.
+  It is needed because the application's PDF extraction writes temporary files.
+  Host bind mounts and volumes stay prohibited;
+- joined only to the database container's network namespace, after that
+  container has been disconnected from every network, so both see loopback alone
+  and ADR-022's loopback condition still holds;
+- given the test role's password and run identifiers, and nothing else;
+- removed at the end of the job.
+
+Every other condition of ADR-022 is unchanged.
+
+**Alternatives considered**
+
+| Alternative | Why not chosen |
+|---|---|
+| pytest on the runner, same user | The tests could reach Docker and credential files |
+| pytest as a separate Linux user with a firewall | No new Docker use, but world-readable runner files stay visible and the boundary rests on runner configuration. It is the fallback if this ADR is declined |
+| Containerize the whole bootstrap too | Changes the proven bootstrap path for no added protection of the tests |
+
+**Limits**
+A container is not a complete security boundary: it shares the runner's kernel.
+Dependencies are installed from PyPI without a lock file at image build time, when
+the network is available. The suite checks its own restrictions from inside, which
+catches configuration mistakes and not code written to remove the checks. Runtime
+behaviour is unverified.
+
+**Removal**
+Delete the test workflow template, `Dockerfile.tests` and `boundary.py` with their
+tests. No image or container outlives a run.
+
+**Note on the wording above**
+"Mount" means what the workflow configures. Docker itself supplies `/etc/hosts`,
+`/etc/hostname`, `/etc/resolv.conf` and the usual pseudo-filesystems to every
+container; none exposes a host directory of the runner's work.

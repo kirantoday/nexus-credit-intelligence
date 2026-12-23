@@ -71,6 +71,19 @@ and every other page are drill-downs from it, not replacements for it.
 Docker is permitted only as an optional packaging step for the Railway backend
 (a `Dockerfile`), never for running a database.
 
+One narrow exception (ADR-022, accepted): a disposable, synthetic-data PostgreSQL
+on a GitHub-hosted CI runner, created and destroyed by a reviewed workflow. It
+never covers local, persistent or production databases, and accepting the ADR did
+not authorize any run.
+
+A second (ADR-023, accepted): in that CI workflow only, one restricted, disposable,
+non-database container that runs pytest, with no host mounts, no Docker socket and
+no external network. Any other use of Docker stays prohibited.
+
+An architectural exception needs the repository maintainer's acceptance. A
+collaborator's authorization does not establish it, and acceptance does not
+authorize workflow activation, a database run, a merge or a deployment.
+
 ---
 
 # Architecture Boundaries
@@ -261,14 +274,9 @@ change becomes necessary during implementation:
 
 # Current Project State
 
-**Milestone 1 (Foundation) is complete.** Milestone 1 hardening (branch rename to
-`main`, `CLAUDE.md`, pre-commit hooks, `README.md`, GitHub templates, GitHub remote
-connection) is in progress/complete per the latest `BUILD_LOG.md` entry — check
-`PLAN.md` § Project Status and § Milestone Status for the current, authoritative
-state.
-
-**Milestone 2 has not started.**
-
-Live Supabase migration verification (`alembic upgrade head` against a real project,
-`pgvector`/`pg_trgm` extension creation) remains pending until valid development
-credentials are configured — tracked as KI-001 in `PLAN.md` § Known Issues.
+Delivery is well past Milestone 1: `PLAN.md` § Project Status and § Milestone
+Status, with the latest `BUILD_LOG.md` entries, are authoritative for what is
+complete. Milestone 10D.2 (document embedding infrastructure) is in progress on a
+feature branch; embeddings are disabled by default and draft migrations
+0021–0023 are unapplied. Live Supabase migration verification (KI-001) was closed
+on 2026-08-05.

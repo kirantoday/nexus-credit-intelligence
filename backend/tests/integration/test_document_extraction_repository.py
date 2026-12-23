@@ -1,12 +1,9 @@
 """Integration tests for `app.repositories.document_extraction_repository`
 (Milestone 10C) against the live shared `nexus` schema.
 
-Covers atomic claiming (state transition, attempt counting, and a
-compiled-SQL proof that `FOR UPDATE SKIP LOCKED` is actually present —
-see `test_claim_next_pending_query_uses_for_update_skip_locked`'s
-docstring for why a commit-based two-connection race test against this
-project's one shared, production-adjacent database was deliberately not
-attempted), stale-job recovery, transactional promotion (demote-then-
+Covers atomic claiming (state transition, attempt counting, and that the
+claim really sends `FOR UPDATE SKIP LOCKED`; there is no two-connection race
+test here), stale-job recovery, transactional promotion (demote-then-
 promote, enforced by the partial unique index), and the bounded-retry/
 terminal-failure split.
 """
@@ -16,6 +13,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from app.core.types import DocumentExtractionSourceType, DocumentExtractionStatus
@@ -113,41 +111,32 @@ def test_claim_next_pending_sets_processing_started_at_and_attempt_count(
 
 
 def test_claim_next_pending_query_uses_for_update_skip_locked(db_session: Session) -> None:
-    """Proves the actual claim mechanism, not just its intent: compiles
-    the exact SELECT `claim_next_pending` issues and asserts Postgres's
-    `FOR UPDATE SKIP LOCKED` clause is present.
+    """Records the SQL `claim_next_pending` actually sends and requires its
+    SELECT to lock with `FOR UPDATE SKIP LOCKED`.
 
-    A *true* two-connection race (connection A holds an uncommitted claim
-    lock, connection B's concurrent claim must skip it) would require
-    genuinely committing seed data to this project's one shared,
-    production-adjacent `nexus` schema first (Postgres never lets a
-    second connection see a first connection's uncommitted rows at any
-    isolation level — there is no way to test cross-connection lock
-    contention without that commit). Given the real risk of leaving
-    orphaned rows in the shared database this project's own production
-    Morning Research Brief reads from if such a test ever failed
-    mid-cleanup, that trade was deliberately not taken — "where
-    practical" (the milestone brief's own phrasing) is judged not to
-    extend to a commit-based test against shared production-adjacent
-    infrastructure. `test_claim_next_pending_returns_none_when_nothing_
-    pending` and `test_claim_next_pending_sets_processing_started_at_and_
-    attempt_count` above already prove the real, live-DB-executed
-    single-connection claim semantics (state transition, attempt
-    counting, no double-claim of an already-`processing` row)."""
-    from sqlalchemy import select
+    This is not a two-connection race, which would need committed rows. The
+    embedding queue has such tests; document extraction does not.
+    """
+    issuer = _seed_issuer(db_session)
+    document = _seed_research_document(db_session, issuer.id)
+    _create_pending(db_session, document.id)
 
-    from app.models.document_extraction import DocumentExtraction as DocumentExtractionModel
+    sent: list[str] = []
 
-    stmt = (
-        select(DocumentExtractionModel)
-        .where(DocumentExtractionModel.status == DocumentExtractionStatus.PENDING.value)
-        .order_by(DocumentExtractionModel.created_at)
-        .limit(1)
-        .with_for_update(skip_locked=True)
-    )
-    compiled = str(stmt.compile(bind=db_session.get_bind(), compile_kwargs={"literal_binds": True}))
-    assert "FOR UPDATE" in compiled.upper()
-    assert "SKIP LOCKED" in compiled.upper()
+    def record(conn: object, cursor: object, statement: str, *args: object) -> None:
+        sent.append(" ".join(statement.split()).upper())
+
+    bind = db_session.get_bind()
+    event.listen(bind, "before_cursor_execute", record)
+    try:
+        claimed = document_extraction_repository.claim_next_pending(db_session)
+    finally:
+        event.remove(bind, "before_cursor_execute", record)
+
+    assert claimed is not None
+    selects = [s for s in sent if s.startswith("SELECT") and "DOCUMENT_EXTRACTION" in s]
+    assert selects, "the claim sent no SELECT on document_extraction"
+    assert "FOR UPDATE SKIP LOCKED" in selects[0]
 
 
 def test_reclaim_stale_processing_requeues_when_attempts_remain(db_session: Session) -> None:
@@ -191,13 +180,18 @@ def test_reclaim_stale_processing_ignores_fresh_processing_rows(db_session: Sess
     issuer = _seed_issuer(db_session)
     document = _seed_research_document(db_session, issuer.id)
     _create_pending(db_session, document.id)
-    document_extraction_repository.claim_next_pending(db_session)
+    claimed = document_extraction_repository.claim_next_pending(db_session)
+    assert claimed is not None  # there must be a fresh processing row to ignore
+    assert claimed.status is DocumentExtractionStatus.PROCESSING
 
     past_cutoff = datetime.now(UTC) - timedelta(seconds=3600)
     recovered = document_extraction_repository.reclaim_stale_processing(
         db_session, stale_after=past_cutoff, max_attempts=3
     )
     assert recovered == []
+    reread = document_extraction_repository.get_extraction(db_session, claimed.id)
+    assert reread is not None
+    assert reread.status is DocumentExtractionStatus.PROCESSING
 
 
 def test_mark_completed_then_promote_sets_current(db_session: Session) -> None:

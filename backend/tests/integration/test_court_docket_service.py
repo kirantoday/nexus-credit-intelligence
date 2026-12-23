@@ -191,6 +191,7 @@ def test_sync_one_docket_clean_entry_produces_no_evidence_or_alert(db_session: S
         sync_docket_entries_fn=fake_sync,
     )
 
+    assert result.entries_discovered == 1  # the entry really was processed
     assert result.alerts_created == 0
     _alerts, total = alert_repository.list_alerts(db_session, issuer_id=issuer_id)
     assert total == 0
@@ -228,6 +229,7 @@ def test_sync_one_docket_routine_chapter_11_boilerplate_produces_no_evidence(
         sync_docket_entries_fn=fake_sync,
     )
 
+    assert result.entries_discovered == 1  # the entry really was processed
     assert result.alerts_created == 0
     evidence = research_evidence_repository.list_evidence(db_session, issuer_id=issuer_id)
     assert evidence == []

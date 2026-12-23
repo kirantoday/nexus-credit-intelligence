@@ -82,6 +82,7 @@ def test_fresh_unavailable_status_is_not_immediately_rerun(db_session: Session) 
 
     # Second run within the recheck TTL should return the *existing* status
     # rows (attempt_count still 1), not re-attempt them.
+    assert len(second_run) == 3  # otherwise the loop below would prove nothing
     for status in second_run.values():
         assert status.attempt_count == 1
 
@@ -92,6 +93,7 @@ def test_force_reruns_regardless_of_freshness(db_session: Session) -> None:
     enrich_issuer(db_session, issuer_id, _NO_CLIENTS, None, environment="test")
     forced = enrich_issuer(db_session, issuer_id, _NO_CLIENTS, None, environment="test", force=True)
 
+    assert len(forced) == 3
     for status in forced.values():
         assert status.attempt_count == 2
 
