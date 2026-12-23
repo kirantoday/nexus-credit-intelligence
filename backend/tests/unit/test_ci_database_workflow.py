@@ -148,82 +148,150 @@ def _run(script: str, cwd: Path, **env: str) -> subprocess.CompletedProcess[str]
 _ACTIVE = ".github/workflows/database-integration.yml"
 _GUARD_TEST = "backend/tests/unit/test_ci_database_workflow.py"
 _SOURCE = "docs/proposed/10D-ci-database-workflow.yml.template"
+_TOOL = "backend/tests/ci_database/verify.py"
 
 
-def _activation(
-    repository: Path, *, extra: str = "", altered: bool = False, commits: int = 1
-) -> str:
-    """A tiny repository: the reviewed commit, then the activation on top."""
+def _git(repository: Path, *arguments: str) -> str:
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.test"]
+    done = subprocess.run(
+        ["git", *identity, "-c", "core.autocrlf=false", *arguments],
+        cwd=repository,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.strip()
 
-    def git(*arguments: str) -> str:
-        identity = ["-c", "user.name=t", "-c", "user.email=t@example.test"]
-        done = subprocess.run(
-            ["git", *identity, "-c", "core.autocrlf=false", *arguments],
-            cwd=repository,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
+
+def _write(repository: Path, path: str, content: str) -> None:
+    target = repository / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content.encode())
+
+
+def _activation(repository: Path, change: str = "") -> str:
+    """A tiny repository: the reviewed commit, then the activation on top, with
+    one optional departure from the contract. Returns the reviewed commit."""
+    repository.mkdir(exist_ok=True)
+    _git(repository, "init", "-q")
+    _write(repository, _SOURCE, "reviewed\n")
+    _write(repository, _GUARD_TEST, "before\n")
+    _write(repository, _TOOL, "reviewed\n")
+    if change == "workflow already present":
+        _write(repository, _ACTIVE, "old\n")
+    _git(repository, "add", "-A")
+    _git(repository, "commit", "-qm", "reviewed")
+    reviewed = _git(repository, "rev-parse", "HEAD")
+
+    if change == "workflow is a renamed tool":
+        # Same bytes as the source, so rename detection would pair them.
+        (repository / ".github/workflows").mkdir(parents=True)
+        (repository / _TOOL).rename(repository / _ACTIVE)
+    elif change != "no workflow":
+        _write(repository, _ACTIVE, "altered\n" if change == "altered" else "reviewed\n")
+    _write(repository, _GUARD_TEST, "after\n")
+    if change in ("application file", "tooling", "template"):
+        path = {"application file": "backend/app/main.py", "tooling": _TOOL, "template": _SOURCE}
+        _write(repository, path[change], "changed\n")
+    if change == "deletion":
+        (repository / _TOOL).unlink()
+    _git(repository, "add", "-A")
+    if change == "executable workflow":
+        _git(repository, "update-index", "--chmod=+x", _ACTIVE)
+    if change == "executable guard test":
+        _git(repository, "update-index", "--chmod=+x", _GUARD_TEST)
+    if change == "symbolic link":
+        blob = _git(repository, "rev-parse", f":{_ACTIVE}")
+        _git(repository, "update-index", "--cacheinfo", f"120000,{blob},{_ACTIVE}")
+    _git(repository, "commit", "-qm", "activate")
+
+    if change == "second commit":
+        _write(repository, _GUARD_TEST, "again\n")
+        _git(repository, "commit", "-qam", "again")
+    if change in ("merge", "reviewed is the second parent"):
+        tree = _git(repository, "rev-parse", "HEAD^{tree}")
+        side = _git(repository, "commit-tree", tree, "-p", reviewed, "-m", "side")
+        parents = [reviewed, side] if change == "merge" else [side, reviewed]
+        merged = _git(
+            repository, "commit-tree", tree, "-p", parents[0], "-p", parents[1], "-m", "merge"
         )
-        return done.stdout.strip()
-
-    def write(path: str, content: str) -> None:
-        target = repository / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content.encode())
-
-    git("init", "-q")
-    write(_SOURCE, "reviewed\n")
-    write(_GUARD_TEST, "before\n")
-    git("add", "-A")
-    git("commit", "-qm", "reviewed")
-    reviewed = git("rev-parse", "HEAD")
-    for number in range(commits):
-        write(_ACTIVE, "changed\n" if altered else "reviewed\n")
-        write(_GUARD_TEST, f"after {number}\n")
-        if extra:
-            write(extra, "x\n")
-        git("add", "-A")
-        git("commit", "-qm", "activate")
+        _git(repository, "update-ref", "HEAD", merged)
     return reviewed
 
 
+def _check_commit(
+    repository: Path, branch: str, *, sha: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    return _run(
+        _script("reviewed"),
+        repository,
+        GITHUB_REF_NAME=branch,
+        GITHUB_SHA=sha or _git(repository, "rev-parse", "HEAD"),
+        GITHUB_ENV=(repository.parent / "github.env").as_posix(),
+    )
+
+
+def test_a_valid_single_parent_activation_is_accepted(tmp_path: Path) -> None:
+    reviewed = _activation(tmp_path / "work")
+    result = _check_commit(tmp_path / "work", f"ci-database/{reviewed}")
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
-    ("change", "accepted"),
+    "change",
     [
-        ({}, True),
-        ({"extra": "backend/app/main.py"}, False),
-        ({"extra": "backend/tests/ci_database/verify.py"}, False),
-        ({"altered": True}, False),
-        ({"commits": 2}, False),
+        "application file",
+        "tooling",
+        "template",
+        "altered",
+        "deletion",
+        "workflow is a renamed tool",
+        "no workflow",
+        "workflow already present",
+        "executable workflow",
+        "executable guard test",
+        "symbolic link",
+        "second commit",
+        "merge",
+        "reviewed is the second parent",
     ],
 )
-def test_the_reviewed_commit_check(tmp_path: Path, change: dict[str, Any], accepted: bool) -> None:
-    reviewed = _activation(tmp_path, **change)
-    result = _run(
-        _script("reviewed"),
-        tmp_path,
-        GITHUB_REF_NAME=f"ci-database/{reviewed}",
-        GITHUB_WORKSPACE=tmp_path.as_posix(),
-        GITHUB_ENV=(tmp_path / "github.env").as_posix(),
-    )
-    assert (result.returncode == 0) is accepted, result.stderr
+def test_any_departure_from_the_activation_contract_is_refused(tmp_path: Path, change: str) -> None:
+    reviewed = _activation(tmp_path / "work", change)
+    result = _check_commit(tmp_path / "work", f"ci-database/{reviewed}")
+    assert result.returncode != 0, change
 
 
 @pytest.mark.parametrize("name", ["ci-database/first-run", "ci-database/" + "a" * 40])
-def test_the_reviewed_commit_check_rejects_an_unrelated_branch_name(
-    tmp_path: Path, name: str
-) -> None:
-    _activation(tmp_path)
-    result = _run(
-        _script("reviewed"),
-        tmp_path,
-        GITHUB_REF_NAME=name,
-        GITHUB_WORKSPACE=tmp_path.as_posix(),
-        GITHUB_ENV=(tmp_path / "github.env").as_posix(),
-    )
+def test_a_malformed_or_unrelated_branch_name_is_refused(tmp_path: Path, name: str) -> None:
+    _activation(tmp_path / "work")
+    assert _check_commit(tmp_path / "work", name).returncode != 0
+
+
+def test_a_checkout_other_than_the_pushed_commit_is_refused(tmp_path: Path) -> None:
+    reviewed = _activation(tmp_path / "work")
+    result = _check_commit(tmp_path / "work", f"ci-database/{reviewed}", sha=reviewed)
     assert result.returncode != 0
+
+
+@pytest.mark.parametrize(("depth", "accepted"), [("1", False), ("2", True)])
+def test_the_checkout_depth_must_include_the_parent(
+    tmp_path: Path, depth: str, accepted: bool
+) -> None:
+    reviewed = _activation(tmp_path / "work")
+    source = (tmp_path / "work").as_uri()
+    _git(tmp_path, "clone", "-q", "--depth", depth, source, "shallow")
+    result = _check_commit(tmp_path / "shallow", f"ci-database/{reviewed}")
+    assert (result.returncode == 0) is accepted, result.stderr
+
+
+def test_the_checkout_fetches_the_parent_commit() -> None:
+    _, workflow = _template()
+    (job,) = workflow["jobs"].values()
+    (checkout,) = (s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 2}
 
 
 def _summary(tmp_path: Path, status: str, stages: str, evidence: str | None) -> str:

@@ -5,7 +5,7 @@
 # (ADR-022 in ARCHITECTURE_DECISIONS.md). One authorization covers one run:
 #   1. Take the reviewed commit <sha> (full 40 characters).
 #   2. Create branch ci-database/<sha> from it.
-#   3. In ONE commit, copy this file unchanged to
+#   3. In ONE non-merge commit, copy this file unchanged to
 #      .github/workflows/database-integration.yml and update
 #      backend/tests/unit/test_ci_database_workflow.py.
 #   4. Push the branch once, when it is new.
@@ -61,14 +61,29 @@ jobs:
           echo "NEXUS_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
           reviewed="${GITHUB_REF_NAME#ci-database/}"
           [[ "$reviewed" =~ ^[0-9a-f]{40}$ ]]
-          [ "$(git rev-parse HEAD^)" = "$reviewed" ]
-          changed="$(git diff --name-only HEAD^ HEAD)"
-          unexpected="$(grep -vxF \
-            -e .github/workflows/database-integration.yml \
-            -e backend/tests/unit/test_ci_database_workflow.py <<< "$changed" || true)"
-          [ -z "$unexpected" ]
-          cmp "$GITHUB_WORKSPACE/.github/workflows/database-integration.yml" \
-            "$GITHUB_WORKSPACE/docs/proposed/10D-ci-database-workflow.yml.template"
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
+          # Exactly one parent, and it is the reviewed commit. The commit object is
+          # read directly: a shallow clone can hide parents from history walking.
+          parents="$(git cat-file commit HEAD | sed -n '/^$/q; s/^parent //p')"
+          [ "$parents" = "$reviewed" ]
+          git cat-file -e "$reviewed^{commit}"
+          workflow=.github/workflows/database-integration.yml
+          guard_test=backend/tests/unit/test_ci_database_workflow.py
+          # Raw form without rename detection shows every path, status and mode.
+          changes="$(git diff --no-renames --raw "$reviewed" HEAD)"
+          added=no
+          while IFS=$'\t' read -r meta path; do
+            read -r old_mode new_mode _ _ status <<< "$meta"
+            case "$old_mode $new_mode $status $path" in
+              ":000000 100644 A $workflow") added=yes ;;
+              ":100644 100644 M $guard_test") ;;
+              *) echo "unexpected change: $status $path" >&2; exit 1 ;;
+            esac
+          done <<< "$changes"
+          [ "$added" = yes ]
+          # Byte for byte the workflow source as reviewed.
+          [ "$(git rev-parse "HEAD:$workflow")" = \
+            "$(git rev-parse "$reviewed:docs/proposed/10D-ci-database-workflow.yml.template")" ]
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:

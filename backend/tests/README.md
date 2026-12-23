@@ -86,8 +86,9 @@ URL, libpq, provider or other test-contract variable, or a `.env` file, refuses
 the run.
 
 **One run per approval.** The workflow skips later pushes and re-runs, and fails
-unless the branch is the reviewed commit plus one commit that copies the workflow
-source unchanged and updates its guard test. Anyone who can push can edit these
+unless the pushed commit has exactly one parent, the reviewed commit named by the
+branch, and only adds the workflow (byte for byte the reviewed source, mode 644)
+and, optionally, updates its guard test. Anyone who can push can edit these
 checks; they stop accidents. A GitHub environment with required reviewers would be
 a stronger control and needs a maintainer to change repository settings.
 
