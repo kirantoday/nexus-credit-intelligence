@@ -270,13 +270,28 @@ Tooling: `backend/tests/ci_database/`. Inactive workflow:
 | Tooling and offline tests | Given (Phase 2B.2a) | Implemented; no database contacted |
 | Accept ADR-022 | Repository maintainer | Accepted (approval reported by the collaborator) |
 | Offline hardening (Phase 2B.2a.1) | Given | Implemented; not run against PostgreSQL |
-| Activate the workflow; one bootstrap run to 0023 (Phase 2B.2b) | Separate | Pending. Applying the drafts there is conditionally approved |
-| Integration and concurrency suite (Phase 2B.3) | Separate | Pending. pytest is not yet wired to this database |
+| Activate the workflow; one bootstrap run to 0023 (Phase 2B.2b) | Separate | Given and run once (51235678907, success). Accepted by the collaborator; that authorization is spent |
+| Offline test enablement (Phase 2B.3a) | Given | Implemented; inactive; nothing run against PostgreSQL |
+| Accept ADR-023 (test-runner container) | Repository maintainer | Pending |
+| Run the integration and concurrency suite (Phase 2B.3b) | Separate | Pending |
 | Promote drafts or migrate any real database | Separate | Not requested |
 
-One authorization covers one run of one reviewed commit. A corrective run needs a
-new review. Nothing in this section has shown that the migrations or the tooling
-work on PostgreSQL.
+One authorization covers one run of one reviewed commit; a corrective run needs a
+new review. Run 51235678907 showed that released history and drafts 0021–0023
+build from empty on PostgreSQL 17.12 with pgvector 0.8.7, and that the bootstrap
+checks pass there. It did not test application behaviour, a populated database,
+managed Supabase, refusal or failure paths, or downgrades.
 
-The embedding and general guards of section 4 do not accept this database
-(loopback, no TLS). Running the suite there needs a reviewed wiring change.
+The branch `ci-database/6bea1ebb…` and its activation commit are kept as the
+record of that run. Do not merge them. Deleting and recreating the branch would
+start another run.
+
+**Before any production migration (planned, not authorized):** on a disposable
+target with synthetic data at 0020, apply each draft and check existing rows;
+inject a failure and confirm the revision is unchanged; rehearse the 0023
+downgrade refusal with a held job, then forward recovery; confirm refusal with
+unexpected objects and with insufficient privileges; check lock duration with
+concurrent activity; repeat on a managed Supabase target.
+
+The guards of section 4 still refuse this database (loopback, no TLS). The suite
+reaches it only through the separate CI profile (`backend/tests/README.md`).

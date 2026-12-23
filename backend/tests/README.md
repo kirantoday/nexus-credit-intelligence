@@ -65,11 +65,12 @@ disposable. Commit containment through savepoints is unit-tested with fakes only
 **TLS.** `sslmode=require` encrypts but does not verify the server's name.
 `verify-full` with a trusted root certificate should be required later.
 
-## Disposable CI database (ADR-022; never run)
+## Disposable CI database (ADR-022)
 
 `tests/ci_database/` bootstraps one PostgreSQL inside a GitHub Actions job. It is
 a separate profile: the contracts above are unchanged and still refuse loopback.
-Nothing runs it today, and `pytest` is not connected to it.
+The bootstrap has run once (Phase 2B.2b, run 51235678907: released history and
+drafts to 0023, then disposal). No test has ever run against that database.
 
 ```
 python -m tests.ci_database.run provision
@@ -121,14 +122,47 @@ run read `skipped`. Versions and revision appear only if final verification pass
 **Limits.** Environment checks can be forged on purpose. The image is not Supabase
 (no pooler, different roles).
 
-**Not implemented yet:** pytest fixtures for this database, and downgrade or
-failure checks. Planned for the latter, in the disposable database only: a failed
+**Not implemented yet:** downgrade or failure checks. Planned, in the disposable database only: a failed
 revision leaves the recorded version unchanged; the 0023 downgrade refuses while
 a job is `held`; 0023 to 0020 and back succeeds. Disposal, not downgrade, is the
 cleanup.
 
 **Removal.** Delete the workflow (if activated), this directory, its
 `test_ci_database_*` tests and support module, and the template.
+
+## Database suite on the CI database (Phase 2B.3a; never run)
+
+Workflow source: `docs/proposed/10D-ci-database-tests-workflow.yml.template`
+(inactive). It needs the second container of the **proposed** ADR-023.
+
+**Selection.** A test is eligible only if it asks for a database session and no
+live provider; the set must equal `tests/ci_database/manifest.txt` (347: 326
+general, 14 embedding, 7 route). The 14 live-provider tests are excluded. Ordinary
+CI fails if the manifest and the collection differ. To regenerate, then review:
+
+```
+python -m pytest -p tests.ci_database.selection --write-ci-manifest --collect-only -q
+```
+
+**A pass** means every selected test passed: a skip, expected failure, error,
+zero selection or a row left in the database fails the run.
+
+**Sessions.** With `NEXUS_ALLOW_EPHEMERAL_CI_DB` set, `db_session` and
+`embedding_db_session` use `ci_database/sessions.py`: the CI profile, then
+read-only checks of server, marker, role limits, versions, revision 0023 and
+grants, on every connection. A refusal fails; it never falls back.
+
+**Isolation.** The test container has no mounts, no Docker socket, no capabilities
+and only loopback; it holds the test role's password and run identifiers. The
+suite refuses to start otherwise (`ci_database/boundary.py`). The migration role
+removes its password before the database leaves the network.
+
+**Data.** Synthetic and created by the tests. Tests roll back; the six concurrency
+tests commit, run last and delete the rows they created
+(`ci_database/cleanup.py`). One fresh database per run.
+
+**Expect first-run failures.** Many tests were written against a populated shared
+database, and the preconditions added in Phase 2B.3a have not run anywhere.
 
 ## Live provider tests
 

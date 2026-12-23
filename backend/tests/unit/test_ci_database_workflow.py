@@ -171,12 +171,13 @@ def _write(repository: Path, path: str, content: str) -> None:
     target.write_bytes(content.encode())
 
 
-def _activation(repository: Path, change: str = "") -> str:
+def _activation(repository: Path, change: str = "", source: str | None = _SOURCE) -> str:
     """A tiny repository: the reviewed commit, then the activation on top, with
     one optional departure from the contract. Returns the reviewed commit."""
     repository.mkdir(exist_ok=True)
     _git(repository, "init", "-q")
-    _write(repository, _SOURCE, "reviewed\n")
+    source = source or _SOURCE
+    _write(repository, source, "reviewed\n")
     _write(repository, _GUARD_TEST, "before\n")
     _write(repository, _TOOL, "reviewed\n")
     if change == "workflow already present":
@@ -193,7 +194,7 @@ def _activation(repository: Path, change: str = "") -> str:
         _write(repository, _ACTIVE, "altered\n" if change == "altered" else "reviewed\n")
     _write(repository, _GUARD_TEST, "after\n")
     if change in ("application file", "tooling", "template"):
-        path = {"application file": "backend/app/main.py", "tooling": _TOOL, "template": _SOURCE}
+        path = {"application file": "backend/app/main.py", "tooling": _TOOL, "template": source}
         _write(repository, path[change], "changed\n")
     if change == "deletion":
         (repository / _TOOL).unlink()
