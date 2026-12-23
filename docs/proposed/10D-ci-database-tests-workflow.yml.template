@@ -96,11 +96,6 @@ jobs:
         id: image
         run: docker build --file tests/ci_database/Dockerfile.tests --tag nexus-ci-tests .
 
-      - name: Check the reviewed test selection before any database exists
-        id: selection
-        # On the runner, with no credential yet. The test container repeats it.
-        run: python -m tests.ci_database.suite --collect-only
-
       - name: Generate throwaway credentials and run identity
         run: |
           set -euo pipefail
@@ -213,7 +208,7 @@ jobs:
           database="$(docker inspect --format '{{.Id}}' nexus-ci-db)"
           # Variables are passed by name, never on the command line. The one mount
           # is the approved in-memory /tmp (ADR-023).
-          docker create --name nexus-ci-tests \
+          id="$(docker create --name nexus-ci-tests \
             --network "container:$database" \
             --user 65534:65534 \
             --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
@@ -229,10 +224,14 @@ jobs:
             --env NEXUS_CI_DB_HOST --env NEXUS_CI_DB_PORT --env NEXUS_CI_DB_NAME \
             --env NEXUS_CI_DB_CONFIRM --env NEXUS_CI_DB_MARKER --env NEXUS_CI_SERVER_NONCE \
             --env NEXUS_CI_TESTER_PASSWORD \
-            nexus-ci-tests > /dev/null
+            nexus-ci-tests)"
+          [[ "$id" =~ ^[0-9a-f]{64}$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
       - name: Verify both containers before anything is released
         id: inspect
+        env:
+          TEST_ID: ${{ steps.create.outputs.id }}
         run: |
           set -euo pipefail
           umask 077
@@ -240,7 +239,7 @@ jobs:
           mkdir "$dir"
           # The raw files hold environment values: never printed, always removed.
           docker image inspect nexus-ci-tests > "$dir/image.json"
-          docker inspect nexus-ci-tests > "$dir/container.json"
+          docker inspect "$TEST_ID" > "$dir/container.json"
           docker inspect nexus-ci-db > "$dir/database.json"
           docker exec nexus-ci-db cat /proc/net/route > "$dir/route"
           docker exec nexus-ci-db cat /proc/net/ipv6_route > "$dir/ipv6_route"
@@ -253,16 +252,36 @@ jobs:
       - name: Run the database tests as the restricted role
         id: tests
         timeout-minutes: 15
+        env:
+          TEST_ID: ${{ steps.create.outputs.id }}
         run: |
           set -euo pipefail
+          [[ "$TEST_ID" =~ ^[0-9a-f]{64}$ ]]
           # Output of the tests must not be able to issue workflow commands.
           token="$(openssl rand -hex 16)"
           echo "::stop-commands::$token"
           status=0
-          # Starts the container that was just verified, by its name.
-          docker start --attach nexus-ci-tests | tee "$RUNNER_TEMP/nexus-ci-tests.txt" || status=$?
+          # Starts the container that was just verified, by its id.
+          docker start --attach "$TEST_ID" | tee "$RUNNER_TEMP/nexus-ci-tests.txt" || status=$?
           echo "::$token::"
-          exit "$status"
+          # The engine's record of this container must agree. Only these fields are read.
+          state="$(docker inspect --type container --format \
+            '{{.Id}} {{.State.Status}} {{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}} {{if .State.Error}}error{{else}}none{{end}}' \
+            "$TEST_ID")" || state=unreadable
+          if [ "$status" -ne 0 ] || [ "$state" != "$TEST_ID exited false 0 false none" ]; then
+            echo "test run refused: attach=$status state=${state#"$TEST_ID "}" >&2
+            exit "$(( status > 0 ? status : 1 ))"
+          fi
+          # Exit code 0 is not enough, since a process can end early. The suite's final
+          # report must be complete too. It can only fail the run, never rescue it.
+          total="$(grep -vcE '^(#|$)' tests/ci_database/manifest.txt)"
+          for line in "tests_selected=$total" "tests_passed=$total" tests_skipped=0 database_left_empty=yes; do
+            if ! grep -qxF "evidence: $line" "$RUNNER_TEMP/nexus-ci-tests.txt"; then
+              echo "test run refused: the final report lacks $line" >&2
+              exit 1
+            fi
+          done
+          echo "evidence: test_container_exit=0" >> "$RUNNER_TEMP/nexus-ci-containers.txt"
 
       - name: Dispose of the database
         id: dispose
@@ -292,7 +311,6 @@ jobs:
             draft_0023=${{ steps.draft_0023.outcome }}
             verify=${{ steps.verify.outcome }}
             image=${{ steps.image.outcome }}
-            selection=${{ steps.selection.outcome }}
             retire=${{ steps.retire.outcome }}
             isolate=${{ steps.isolate.outcome }}
             create=${{ steps.create.outcome }}
@@ -311,21 +329,33 @@ jobs:
           )
           read -r -a stages <<< "$STAGES"
           # Present only if every verification passed.
-          # The stage outcomes above are authoritative; these lines are detail.
-          for file in "$RUNNER_TEMP/nexus-ci-evidence.txt" "$RUNNER_TEMP/nexus-ci-containers.txt" \
-            "$RUNNER_TEMP/nexus-ci-tests.txt"; do
+          # The stage outcomes above are authoritative; these lines are detail, and
+          # both files are written by the runner's own steps.
+          for file in "$RUNNER_TEMP/nexus-ci-evidence.txt" "$RUNNER_TEMP/nexus-ci-containers.txt"; do
             if [ -f "$file" ]; then
               while read -r label value; do
                 if [ "$label" = "evidence:" ]; then facts+=("$value"); fi
               done < "$file"
             fi
           done
+          # Test output is untrusted: only these exact shapes are repeated, apart from
+          # the facts above and labelled as what the tests reported.
+          reported=()
+          if [ -f "$RUNNER_TEMP/nexus-ci-tests.txt" ]; then
+            shapes='tests_(selected|passed|skipped)=[0-9]{1,5}|authentication_preflight=passed|database_left_empty=yes'
+            mapfile -t reported < <(grep -xE "evidence: ($shapes)" "$RUNNER_TEMP/nexus-ci-tests.txt" \
+              | tail -n 5 | cut -d' ' -f2 || true)
+          fi
           {
             echo "## Disposable database run"
             echo "| Item | Value |"
             echo "|---|---|"
             for item in "${facts[@]}" "${stages[@]}"; do echo "| ${item%%=*} | ${item#*=} |"; done
+            for item in "${reported[@]}"; do echo "| reported by tests, unverified: ${item%%=*} | ${item#*=} |"; done
           } >> "$GITHUB_STEP_SUMMARY"
           # Also as annotations, which are readable without downloading job logs.
           echo "::notice title=database-run::${facts[*]}"
           echo "::notice title=database-stages::${stages[*]}"
+          if (( ${#reported[@]} )); then
+            echo "::notice title=database-tests-reported-unverified::${reported[*]}"
+          fi

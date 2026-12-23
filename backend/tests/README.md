@@ -118,6 +118,11 @@ relies on the hosted runner being discarded.
 **Evidence.** The run page shows a summary table, and the same facts as two
 annotations that are readable without downloading job logs. Stages that did not
 run read `skipped`. Versions and revision appear only if final verification passed.
+Counts printed by the test run appear separately as "reported by tests,
+unverified": test output can fail a run but never make one pass. A test run is accepted only
+if the attached command succeeded, Docker records that same container as exited
+with code 0 (not running, not out of memory, no error), and the final report shows
+every test in the manifest passed.
 
 **Limits.** Environment checks can be forged on purpose. The image is not Supabase
 (no pooler, different roles).
