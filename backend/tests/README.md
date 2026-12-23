@@ -100,8 +100,8 @@ existing database.
 **Roles.** `nexus_ci_bootstrap` provisions and then loses its password;
 `nexus_ci_migrator` owns the schema; `nexus_ci_tester` has row access only.
 
-**Image.** `pgvector/pgvector:0.8.0-pg17`, pinned by digest: PostgreSQL 17.6 and
-pgvector 0.8.0 according to Docker Hub registry metadata. Never pulled here; the
+**Image.** `pgvector/pgvector:0.8.7-pg17`, pinned by digest: PostgreSQL 17.12 and
+pgvector 0.8.7 according to Docker Hub registry metadata. Never pulled here; the
 tooling checks server and extension versions at run time.
 
 **Image review.** The image is pinned by digest. Review it, including upstream

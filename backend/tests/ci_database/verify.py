@@ -17,10 +17,10 @@ from sqlalchemy import text
 from app.db.base import NEXUS_SCHEMA, Base
 from tests.ci_database.profile import BOOTSTRAP_ROLE, TESTER_ROLE, CiProfile
 
-# pgvector/pgvector:0.8.0-pg17 (ADR-022). Review the pinned image before each
+# pgvector/pgvector:0.8.7-pg17 (ADR-022). Review the pinned image before each
 # authorized run.
-SERVER_VERSION_NUM = "170006"
-EXTENSIONS = {"vector": ("0.8.0", "public"), "pg_trgm": ("1.6", "public")}
+SERVER_VERSION_NUM = "170012"
+EXTENSIONS = {"vector": ("0.8.7", "public"), "pg_trgm": ("1.6", "public")}
 
 DRAFT_TABLES = {
     "0021": frozenset({"public_document_approval"}),

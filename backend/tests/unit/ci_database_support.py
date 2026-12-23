@@ -95,7 +95,7 @@ class FakeServer:
         self.comment: str | None = profile.marker
         self.role_attributes = (False,) * 5
         self.memberships = 0
-        self.extensions = [("vector", "0.8.0", "public"), ("pg_trgm", "1.6", "public")]
+        self.extensions = [("vector", "0.8.7", "public"), ("pg_trgm", "1.6", "public")]
         self.age = 5.0
         self.databases = ["postgres", "template0", "template1"]
         self.roles = [BOOTSTRAP_ROLE]

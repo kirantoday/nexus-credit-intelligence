@@ -76,7 +76,7 @@ def test_an_untouched_server_from_this_run_is_accepted_without_writing() -> None
             "other databases",
         ),
         ("roles", ["nexus_ci_bootstrap", "authenticator"], "other roles"),
-        ("extensions", [("vector", "0.8.0", "public")], "extensions installed"),
+        ("extensions", [("vector", "0.8.7", "public")], "extensions installed"),
         ("foreign_relations", 1, "relations exist"),
         ("extra_schemas", {"reporting"}, "schemas are not"),
         ("extra_schemas", {"nexus"}, "schemas are not"),
@@ -671,9 +671,9 @@ def test_the_verify_command_succeeds_read_only_as_the_test_role(
     output = capsys.readouterr()
     assert output.err == ""
     assert output.out.splitlines() == [
-        "evidence: server_version_num=170006",
+        "evidence: server_version_num=170012",
         "evidence: pg_trgm=1.6@public",
-        "evidence: vector=0.8.0@public",
+        "evidence: vector=0.8.7@public",
         "evidence: database_identity=verified",
         "evidence: final_revision=0023",
         "evidence: restricted_role=verified",
@@ -709,7 +709,7 @@ def test_the_verify_command_fails_without_evidence(
     elif breakage == "privilege":
         case.server.tester_can = {"public:CREATE"}
     elif breakage == "extension":
-        case.server.extensions = [("vector", "0.8.2", "public")]
+        case.server.extensions = [("vector", "0.8.0", "public")]
     else:
         case.server.revision = "0022"
     assert case.command() == 1

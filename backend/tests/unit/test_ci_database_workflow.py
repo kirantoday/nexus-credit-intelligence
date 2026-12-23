@@ -64,7 +64,7 @@ def test_the_image_and_actions_are_pinned_and_the_port_is_loopback_only() -> Non
     source, workflow = _template()
     (job,) = workflow["jobs"].values()
     assert re.fullmatch(
-        r"pgvector/pgvector:0\.8\.0-pg17@sha256:[0-9a-f]{64}", job["env"]["NEXUS_PG_IMAGE"]
+        r"pgvector/pgvector:0\.8\.7-pg17@sha256:[0-9a-f]{64}", job["env"]["NEXUS_PG_IMAGE"]
     )
     for step in job["steps"]:
         if "uses" in step:
