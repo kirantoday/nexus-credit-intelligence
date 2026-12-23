@@ -51,7 +51,9 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
 def db_session() -> Iterator[object]:
     """A session on a verified disposable database, always rolled back. Skips
     unless requested; fails if requested and not demonstrably safe."""
-    generator = database_guard.open_general_session(isolation.guard_environment())
+    generator = embedding_db_guard.open_test_session(
+        isolation.guard_environment(), database_guard.open_general_session
+    )
     refusal = skipped = None
     try:
         session = next(generator)

@@ -8,9 +8,8 @@ skipped or refused before any connection.
 Two connections cannot see each other's uncommitted rows, so unlike the other
 embedding tests these **commit**. The extra connections come from the engine
 the guard has already verified, while its permission is held. Each test uses a
-model name of its own, so no claim can reach another test's job, and its job,
-vector and call-log rows are deleted afterwards. The seeded issuer, document,
-extraction, chunk and provenance rows stay in the disposable database.
+model name of its own, so no claim can reach another test's job. Every row the
+test created is deleted afterwards (`tests/ci_database/cleanup.py`).
 
 Nothing sleeps: a conflict is bounded by PostgreSQL's `lock_timeout`.
 """
@@ -38,6 +37,7 @@ from app.repositories import (
     document_embedding_job_repository,
 )
 from app.services.document_embedding_service import SqlJobStore
+from tests.ci_database import cleanup
 from tests.integration.embedding_db_guard import embedding_db_session  # noqa: F401
 from tests.integration.test_document_chunk_repository import (
     _chunk_create,
@@ -136,7 +136,8 @@ def queue(embedding_db_session: Session) -> Iterator[_Queue]:  # noqa: F811
     spec = EmbeddingModelSpec("fake", model, "fake-1", _DIM)
     seed = Session(bind=engine, autoflush=False)
     sessions: list[Session] = []
-    job_id: uuid.UUID | None = None
+    before = cleanup.snapshot(seed)
+    seed.rollback()
     try:
         issuer = _seed_issuer(seed)
         document = _seed_research_document(seed, issuer.id)
@@ -164,7 +165,6 @@ def queue(embedding_db_session: Session) -> Iterator[_Queue]:  # noqa: F811
                 dimension=_DIM,
             ),
         )
-        job_id = job.id
         seed.commit()
         yield _Queue(
             engine,
@@ -182,17 +182,7 @@ def queue(embedding_db_session: Session) -> Iterator[_Queue]:  # noqa: F811
             session.close()
             connection.close()  # type: ignore[union-attr]
         seed.rollback()
-        if job_id is not None:
-            for table, column in (
-                ("document_chunk_embedding", "job_id"),
-                ("embedding_call_log", "job_id"),
-                ("document_embedding_job", "id"),
-            ):
-                seed.execute(
-                    text(f"DELETE FROM nexus.{table} WHERE {column} = :job"),  # noqa: S608
-                    {"job": job_id},
-                )
-            seed.commit()
+        cleanup.remove_new_rows(seed, before)
         seed.close()
 
 

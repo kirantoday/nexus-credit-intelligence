@@ -3,6 +3,7 @@
     python -m tests.ci_database.run provision
     python -m tests.ci_database.run migrate released|0021|0022|0023
     python -m tests.ci_database.run verify
+    python -m tests.ci_database.run retire
 
 The profile is validated before anything else. Then `tests.isolation` is
 installed, so the driver can reach only the target the profile built. No
@@ -24,7 +25,7 @@ from sqlalchemy.pool import NullPool
 from app.repositories import embedding_schema_repository
 from tests import isolation
 from tests.ci_database import migrate, provision, verify
-from tests.ci_database.profile import CiProfile, CiProfileRefusal, load_profile
+from tests.ci_database.profile import MIGRATOR_ROLE, CiProfile, CiProfileRefusal, load_profile
 from tests.ci_database.verify import CiVerificationError
 from tests.integration.embedding_db_guard import GuardRefusal
 
@@ -52,6 +53,17 @@ def _provision(profile: CiProfile, factory: Callable[..., Any]) -> None:
         engine = _engine(factory, profile.url(), isolation_level="AUTOCOMMIT")
         with engine.connect() as connection:
             provision.prepare_database(connection, profile)
+
+
+def _retire(profile: CiProfile, factory: Callable[..., Any]) -> None:
+    """The migration role removes its own password, so nothing left on the
+    runner can sign in as it."""
+    with isolation.permitted_database(profile.url()):
+        engine = _engine(factory, profile.url(), isolation_level="AUTOCOMMIT")
+        with engine.connect() as connection:
+            verify.verify_target(connection, profile)
+            verify.verify_revision(connection, "0023")
+            verify.run(connection, f"ALTER ROLE {MIGRATOR_ROLE} PASSWORD NULL")
 
 
 def _verify(profile: CiProfile, factory: Callable[..., Any]) -> list[str]:
@@ -91,6 +103,7 @@ def main(
     commands.add_parser("provision")
     commands.add_parser("migrate").add_argument("stage", choices=sorted(migrate.STAGES))
     commands.add_parser("verify")
+    commands.add_parser("retire")
     args = parser.parse_args(argv)
     factory = engine_factory or create_engine
 
@@ -102,6 +115,8 @@ def main(
             _provision(profile, factory)
         elif args.command == "verify":
             evidence = _verify(profile, factory)
+        elif args.command == "retire":
+            _retire(profile, factory)
         else:
             with isolation.permitted_database(profile.url()):
                 migrate.run_stage(_engine(factory, profile.url()), profile, args.stage)

@@ -373,9 +373,26 @@ def open_verified_session(
         permission.__exit__(None, None, None)
 
 
+def open_test_session(env: Mapping[str, str], opener: Callable[..., Iterator[Session]]) -> Any:
+    """`opener` unless the disposable CI database was asked for, which has its
+    own profile and checks (`tests/ci_database/sessions.py`)."""
+    from tests.ci_database import sessions
+
+    if not sessions.requested(env):
+        return opener(env)
+
+    def disposable() -> Iterator[Session]:
+        try:
+            yield from sessions.open_session(env)
+        except sessions.REFUSALS as exc:
+            raise GuardRefusal(str(exc)) from None
+
+    return disposable()
+
+
 @pytest.fixture
 def embedding_db_session() -> Iterator[Session]:
-    generator = open_verified_session(isolation.guard_environment())
+    generator = open_test_session(isolation.guard_environment(), open_verified_session)
     refusal = skipped = None
     try:
         session = next(generator)

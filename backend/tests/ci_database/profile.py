@@ -39,7 +39,12 @@ OPT_IN_ENV = "NEXUS_ALLOW_EPHEMERAL_CI_DB"
 BOOTSTRAP_ROLE = "nexus_ci_bootstrap"
 MIGRATOR_ROLE = "nexus_ci_migrator"
 TESTER_ROLE = "nexus_ci_tester"
-ROLES = {"provision": BOOTSTRAP_ROLE, "migrate": MIGRATOR_ROLE, "verify": TESTER_ROLE}
+ROLES = {
+    "provision": BOOTSTRAP_ROLE,
+    "migrate": MIGRATOR_ROLE,
+    "retire": MIGRATOR_ROLE,
+    "verify": TESTER_ROLE,
+}
 PASSWORD_ENV = {
     BOOTSTRAP_ROLE: "NEXUS_CI_BOOTSTRAP_PASSWORD",
     MIGRATOR_ROLE: "NEXUS_CI_MIGRATOR_PASSWORD",
