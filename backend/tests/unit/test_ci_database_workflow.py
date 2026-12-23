@@ -26,8 +26,11 @@ def _template() -> tuple[str, dict[Any, Any]]:
     return source, yaml.safe_load(source)
 
 
-def test_no_database_workflow_is_active() -> None:
-    assert [p.name for p in _WORKFLOWS.iterdir()] == ["ci.yml"]
+def test_the_only_database_workflow_is_the_reviewed_copy() -> None:
+    # On an activation commit exactly one database workflow exists, and it is
+    # byte for byte the reviewed source. Ordinary branches carry neither.
+    assert sorted(p.name for p in _WORKFLOWS.iterdir()) == ["ci.yml", "database-integration.yml"]
+    assert (_WORKFLOWS / "database-integration.yml").read_bytes() == _TEMPLATE.read_bytes()
     active = (_WORKFLOWS / "ci.yml").read_text(encoding="utf-8").lower()
     for word in ("postgres", "ci_database", "nexus_ci", "docker"):
         assert word not in active
