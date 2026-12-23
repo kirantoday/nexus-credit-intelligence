@@ -15,11 +15,11 @@ BOOTSTRAP_PASSWORD = "bootstrap" + "0" * 32
 MIGRATOR_PASSWORD = "migrator" + "1" * 32
 TESTER_PASSWORD = "tester" + "2" * 32
 DATABASE = "nexus_ci_123456_1"
-REF = "refs/heads/ci-database/first-run"
+REF = "refs/heads/ci-database/" + "c3" * 20
 REPOSITORY = "kirantoday/nexus-credit-intelligence"
 
 
-def ci_environment(purpose: str = "migrate", **changes: str | None) -> dict[str, str]:
+def ci_environment(purpose: str = "migrate", /, **changes: str | None) -> dict[str, str]:
     passwords = {
         "NEXUS_CI_BOOTSTRAP_PASSWORD": BOOTSTRAP_PASSWORD,
         "NEXUS_CI_MIGRATOR_PASSWORD": MIGRATOR_PASSWORD,
@@ -68,6 +68,19 @@ class Result:
     def scalar(self) -> Any:
         return self.rows[0][0] if self.rows else None
 
+    def scalars(self) -> Result:
+        return Result([row[0] for row in self.rows])
+
+    def all(self) -> list[Any]:
+        return self.rows
+
+
+class CatalogResult(Result):
+    """The preflight's catalog double answers with plain values and objects."""
+
+    def scalar(self) -> Any:
+        return self.rows[0] if self.rows else None
+
 
 class FakeServer:
     """One connection's view of a server. Change an attribute to break a check."""
@@ -86,7 +99,11 @@ class FakeServer:
         self.age = 5.0
         self.databases = ["postgres", "template0", "template1"]
         self.roles = [BOOTSTRAP_ROLE]
-        self.foreign_tables = 0
+        self.foreign_relations = 0
+        self.extra_schemas: set[str] = set()
+        self.public_objects = 0
+        # Answers the worker preflight's catalog queries, when a test sets one.
+        self.catalog: Any = None
         self.revision: str | None = None
         self.extra_tables: set[str] = set()
         self.tester_can: set[str] = set()
@@ -95,13 +112,16 @@ class FakeServer:
 
     def writes(self) -> list[str]:
         reads = ("SELECT", "SET TRANSACTION READ ONLY")
-        return [s for s in self.statements if not s.startswith(reads)]
+        return [s for s in self.statements if not s.lstrip().startswith(reads)]
 
     def execute(self, clause: Any, params: dict[str, Any] | None = None) -> Result:
         sql, params = str(clause), params or {}
         self.statements.append(sql)
         if self.fail_on and sql.startswith(self.fail_on):
             raise RuntimeError("injected failure")
+        if self.catalog is not None and "pg_catalog." in sql:
+            return CatalogResult(self.catalog.answer(sql, params))
+        schemas = {"public"} | ({"nexus"} if self.revision else set()) | self.extra_schemas
         tables = (
             verify.expected_tables(self.revision) | self.extra_tables if self.revision else set()
         )
@@ -114,8 +134,9 @@ class FakeServer:
             verify.ROLE_SQL: [self.role_attributes],
             verify.MEMBERSHIP_SQL: [(self.memberships,)],
             verify.EXTENSION_SQL: list(self.extensions),
-            verify.FOREIGN_TABLES_SQL: [(self.foreign_tables,)],
-            verify.SCHEMA_SQL: [(1 if self.revision else 0,)],
+            verify.FOREIGN_RELATIONS_SQL: [(self.foreign_relations,)],
+            verify.SCHEMAS_SQL: [(name,) for name in schemas],
+            provision.PUBLIC_OBJECTS_SQL: [(self.public_objects,)],
             verify.TABLES_SQL: [(t,) for t in tables],
             verify.REVISION_SQL: [(self.revision,)],
             provision.SERVER_AGE_SQL: [(self.age,)],

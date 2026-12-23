@@ -26,6 +26,7 @@ from tests import isolation
 from tests.ci_database import migrate, provision, run, verify
 from tests.ci_database.profile import CiProfile, load_profile
 from tests.ci_database.verify import CiVerificationError
+from tests.integration.embedding_db_guard import GuardRefusal
 from tests.unit.ci_database_support import (
     BOOTSTRAP_PASSWORD,
     MARKER,
@@ -34,6 +35,8 @@ from tests.unit.ci_database_support import (
     FakeServer,
     ci_environment,
 )
+from tests.unit.test_embedding_db_guard import Inspector
+from tests.unit.test_embedding_schema_preflight import _Catalog
 
 
 def _profile(purpose: str) -> CiProfile:
@@ -57,30 +60,37 @@ def test_an_untouched_server_from_this_run_is_accepted_without_writing() -> None
 
 
 @pytest.mark.parametrize(
-    ("attribute", "value"),
+    ("attribute", "value", "reason"),
     [
-        ("database", "other"),
-        ("user", "postgres"),
-        ("cluster", "nexus-ci-" + "0" * 32),
-        ("cluster", ""),
-        ("cluster_source", "configuration file"),
-        ("version", "180000"),
-        ("age", 3600.0),
-        ("databases", ["postgres", "template0", "template1", "app"]),
-        ("databases", ["postgres", "template0", "template1", "nexus_ci_123456_1"]),
-        ("roles", ["nexus_ci_bootstrap", "authenticator"]),
-        ("extensions", [("vector", "0.8.0", "public")]),
-        ("foreign_tables", 3),
-        ("revision", "0020"),
+        ("database", "other", "not the expected one"),
+        ("user", "postgres", "connected role"),
+        ("cluster", "nexus-ci-" + "0" * 32, "not started by this run"),
+        ("cluster", "", "not started by this run"),
+        ("cluster_source", "configuration file", "set when the server started"),
+        ("version", "180000", "server version"),
+        ("age", 3600.0, "not newly started"),
+        ("databases", ["postgres", "template0", "template1", "app"], "other databases"),
+        (
+            "databases",
+            ["postgres", "template0", "template1", "nexus_ci_123456_1"],
+            "other databases",
+        ),
+        ("roles", ["nexus_ci_bootstrap", "authenticator"], "other roles"),
+        ("extensions", [("vector", "0.8.0", "public")], "extensions installed"),
+        ("foreign_relations", 1, "relations exist"),
+        ("extra_schemas", {"reporting"}, "schemas are not"),
+        ("extra_schemas", {"nexus"}, "schemas are not"),
+        ("public_objects", 2, "functions or types"),
+        ("revision", "0020", "schemas are not"),
     ],
 )
 def test_an_existing_or_unfamiliar_server_is_never_written_to(
-    attribute: str, value: object
+    attribute: str, value: object, reason: str
 ) -> None:
     profile, server = _pristine()
     provision.verify_untouched_server(server, profile)
     setattr(server, attribute, value)
-    with pytest.raises(CiVerificationError):
+    with pytest.raises(CiVerificationError, match=reason):
         provision.verify_untouched_server(server, profile)
     assert server.writes() == []
 
@@ -268,6 +278,10 @@ class _Engine:
             execute = staticmethod(server.execute)
 
             @staticmethod
+            def commit() -> None:
+                return None
+
+            @staticmethod
             @contextmanager
             def begin() -> Iterator[None]:
                 yield
@@ -435,3 +449,270 @@ def test_literals_in_provisioning_statements_are_not_read_as_parameters() -> Non
     provision.create_database(server, profile)
     for statement in server.writes():
         assert text(statement).compile().params == {}, statement.split()[:2]
+
+
+# --- complete successful paths ----------------------------------------------------------------
+
+
+def _upgrade_through_the_real_environment(
+    monkeypatch: pytest.MonkeyPatch, server: FakeServer, engine: _Engine
+) -> list[str]:
+    """Lets the real `command.upgrade` load the test environment and resolve its
+    plan; only the statements themselves are replaced."""
+    planned: list[str] = []
+
+    @contextmanager
+    def transaction(self: Any) -> Iterator[None]:
+        yield
+
+    def configure(self: Any, **options: Any) -> None:
+        assert options["connection"] is engine.connection
+        assert options["version_table_schema"] == "nexus"
+
+    def run_migrations(self: Any) -> None:
+        steps = self.context_opts["fn"]((server.revision,), None)
+        planned.extend(step.revision.revision for step in steps)
+        server.revision = planned[-1]
+
+    monkeypatch.setattr(EnvironmentContext, "configure", configure)
+    monkeypatch.setattr(EnvironmentContext, "begin_transaction", transaction)
+    monkeypatch.setattr(EnvironmentContext, "run_migrations", run_migrations)
+    return planned
+
+
+def _stage_0023(
+    monkeypatch: pytest.MonkeyPatch, *, inspected_revision: str = "0023"
+) -> tuple[FakeServer, list[str], list[str]]:
+    server = FakeServer(_profile("migrate"))
+    server.revision = "0022"
+    engine = _Engine(server)
+    planned = _upgrade_through_the_real_environment(monkeypatch, server, engine)
+    inspected: list[str] = []
+
+    def inspector(connection: Any) -> Inspector:
+        assert connection is engine.connection
+        inspected.append(server.revision or "")
+        return Inspector(inspected_revision)
+
+    migrate.run_stage(engine, _profile("migrate"), "0023", inspector_factory=inspector)
+    assert engine.connections == 1
+    return server, planned, inspected
+
+
+def test_stage_0023_applies_one_revision_grants_and_checks_the_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server, planned, inspected = _stage_0023(monkeypatch)
+    assert planned == ["0023"] and inspected == ["0023"]
+    schema = "CREATE SCHEMA IF NOT EXISTS nexus"
+    assert server.writes() == [schema, *migrate.GRANTS]
+    last_grant = server.statements.index(migrate.GRANTS[-1])
+    assert server.statements.index(schema) < server.statements.index(migrate.GRANTS[0])
+    assert verify.REVISION_SQL in server.statements[last_grant:]  # re-verified afterwards
+    assert verify.TABLE_PRIVILEGE_SQL in server.statements[last_grant:]
+
+
+def test_stage_0023_fails_if_the_scheduling_objects_did_not_appear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(GuardRefusal, match="0023 is required"):
+        _stage_0023(monkeypatch, inspected_revision="0022")
+
+
+def test_a_failing_revision_stops_before_any_grant() -> None:
+    profile = _profile("migrate")
+    server = FakeServer(profile)
+    server.revision = "0020"
+
+    def upgrade(config: Config, target: str) -> None:
+        raise RuntimeError("revision failed")
+
+    with pytest.raises(RuntimeError, match="revision failed"):
+        migrate.run_stage(_Engine(server), profile, "0021", upgrade=upgrade)
+    assert server.writes() == []
+    with pytest.raises(CiVerificationError, match="tables do not match|recorded revision"):
+        _stage("0022", server, profile)  # the next stage cannot follow
+
+
+class _Cluster:
+    """The server a `provision` run sees: statements change its state, and a
+    database can be connected to only after it has been created."""
+
+    def __init__(self) -> None:
+        self.profile = _profile("provision")
+        self.maintenance = FakeServer(self.profile, database="postgres")
+        self.maintenance.extensions = []
+        self.created: FakeServer | None = None
+        self.log: list[tuple[str, str]] = []
+        self.engines: list[tuple[str, dict[str, Any]]] = []
+
+    def engine(self, url: Any, **options: Any) -> Any:
+        self.engines.append((url.database, {**options, "username": url.username}))
+        cluster = self
+
+        class Engine:
+            @contextmanager
+            def connect(self) -> Iterator[Any]:
+                if url.database == "postgres":
+                    server = cluster.maintenance
+                else:
+                    assert cluster.created is not None, "database does not exist"
+                    assert url.database == cluster.created.database
+                    server = cluster.created
+
+                class Connection:
+                    @staticmethod
+                    def execute(clause: Any, params: Any = None) -> Any:
+                        cluster.log.append((server.database, str(clause)))
+                        result = server.execute(clause, params)
+                        cluster.apply(str(clause), server)
+                        return result
+
+                yield Connection()
+
+        return Engine()
+
+    def apply(self, sql: str, server: FakeServer) -> None:
+        if sql.startswith("CREATE DATABASE"):
+            name = sql.split('"')[1]
+            self.created = FakeServer(self.profile, database=name)
+            self.created.comment, self.created.extensions = None, []
+            self.maintenance.databases.append(name)
+        elif sql.startswith("COMMENT ON DATABASE"):
+            assert self.created is not None
+            self.created.comment = sql.split("'")[1]
+        elif sql.startswith("CREATE ROLE"):
+            self.maintenance.roles.append(sql.split()[2])
+        elif sql.startswith("CREATE EXTENSION"):
+            name = sql.split()[2]
+            server.extensions.append((name, verify.EXTENSIONS[name][0], "public"))
+
+
+def test_the_provision_command_succeeds_in_order(capsys: pytest.CaptureFixture[str]) -> None:
+    cluster = _Cluster()
+    code = run.main(["provision"], engine_factory=cluster.engine, env=ci_environment("provision"))
+    output = capsys.readouterr()
+    assert (code, output.out, output.err) == (0, "provision: ok\n", "")
+    database = "nexus_ci_123456_1"
+    assert [name for name, _ in cluster.engines] == ["postgres", database]
+    for _, options in cluster.engines:
+        assert options["isolation_level"] == "AUTOCOMMIT"
+        assert options["username"] == "nexus_ci_bootstrap"
+    writes = [(d, s) for d, s in cluster.log if not s.startswith("SELECT")]
+    assert [f"{d}: {' '.join(s.split()[:3])}" for d, s in writes] == [
+        f'postgres: CREATE DATABASE "{database}"',
+        "postgres: COMMENT ON DATABASE",
+        "postgres: CREATE ROLE nexus_ci_migrator",
+        "postgres: CREATE ROLE nexus_ci_tester",
+        "postgres: REVOKE ALL ON",
+        "postgres: REVOKE ALL ON",
+        "postgres: REVOKE ALL ON",
+        "postgres: GRANT CONNECT, CREATE",
+        "postgres: GRANT CONNECT ON",
+        f"{database}: CREATE EXTENSION vector",
+        f"{database}: CREATE EXTENSION pg_trgm",
+        f"{database}: REVOKE CREATE ON",
+        f"{database}: ALTER ROLE nexus_ci_bootstrap",
+    ]
+    # Every prerequisite is read before the first write on each database.
+    first_write = cluster.log.index(writes[0])
+    assert ("postgres", verify.EXTENSION_SQL) in cluster.log[:first_write]
+    assert cluster.created is not None and cluster.created.comment == MARKER
+    assert isolation.take_violations() == []
+
+
+def test_the_provision_command_will_not_adopt_an_existing_database(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cluster = _Cluster()
+    cluster.maintenance.databases.append("nexus_ci_123456_1")
+    code = run.main(["provision"], engine_factory=cluster.engine, env=ci_environment("provision"))
+    assert code == 1 and "other databases" in capsys.readouterr().err
+    assert all(s.startswith("SELECT") for _, s in cluster.log)
+    assert [name for name, _ in cluster.engines] == ["postgres"]
+
+
+class _Verification:
+    """The `verify` command against a database at 0023, with the existing
+    preflight's catalog double answering the real preflight."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.server = FakeServer(_profile("verify"))
+        self.server.revision = "0023"
+        self.catalog = _Catalog()
+        self.server.catalog = self.catalog
+        self.engines: list[tuple[str, dict[str, Any]]] = []
+
+        class Session:
+            def __init__(self, bind: Any) -> None:
+                self.execute = bind.execute
+
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        monkeypatch.setattr(run, "Session", Session)
+
+    def engine(self, url: Any, **options: Any) -> _Engine:
+        self.engines.append((url.username, options))
+        return _Engine(self.server)
+
+    def command(self) -> int:
+        return run.main(["verify"], engine_factory=self.engine, env=ci_environment("verify"))
+
+
+def test_the_verify_command_succeeds_read_only_as_the_test_role(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = _Verification(monkeypatch)
+    assert case.command() == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert output.out.splitlines() == [
+        "evidence: server_version_num=170006",
+        "evidence: pg_trgm=1.6@public",
+        "evidence: vector=0.8.0@public",
+        "evidence: database_identity=verified",
+        "evidence: final_revision=0023",
+        "evidence: restricted_role=verified",
+        "evidence: schema_preflight=passed",
+        "verify: ok",
+    ]
+    ((username, options),) = case.engines
+    assert username == "nexus_ci_tester"
+    assert "search_path=nexus,public" in options["connect_args"]["options"]
+    assert case.server.statements[0] == "SET TRANSACTION READ ONLY"
+    assert case.server.writes() == []
+    assert case.catalog.asked, "the real preflight asked for table privileges"
+
+
+@pytest.mark.parametrize(
+    ("breakage", "message"),
+    [
+        ("preflight", "schema preflight reported 1 problem"),
+        ("privilege", "test role can create objects"),
+        ("extension", "extensions, versions or schemas"),
+        ("revision", "the recorded revision is not 0023"),
+    ],
+)
+def test_the_verify_command_fails_without_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    breakage: str,
+    message: str,
+) -> None:
+    case = _Verification(monkeypatch)
+    if breakage == "preflight":
+        case.catalog.vector = False
+    elif breakage == "privilege":
+        case.server.tester_can = {"public:CREATE"}
+    elif breakage == "extension":
+        case.server.extensions = [("vector", "0.8.2", "public")]
+    else:
+        case.server.revision = "0022"
+    assert case.command() == 1
+    output = capsys.readouterr()
+    assert message in output.err and output.out == ""
+    assert case.server.writes() == []

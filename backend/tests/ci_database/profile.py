@@ -26,9 +26,11 @@ from tests import isolation
 
 REPOSITORY = "kirantoday/nexus-credit-intelligence"
 WORKFLOW_PATH = ".github/workflows/database-integration.yml"
-# Only a deliberate push of a branch under this prefix may start a run.
+# A run starts only from a branch named after the reviewed commit it is built on.
+# The workflow checks that relationship; here only the shape is checked.
 EVENT_NAME = "push"
 REF_PREFIX = "refs/heads/ci-database/"
+REF_RE = re.compile(REF_PREFIX + "[0-9a-f]{40}")
 
 HOST = "127.0.0.1"
 PORT = 55432
@@ -155,11 +157,13 @@ def load_profile(
     _equal(env, "GITHUB_REPOSITORY", REPOSITORY)
     _equal(env, "GITHUB_EVENT_NAME", EVENT_NAME)
     ref = env.get("GITHUB_REF", "")
-    if not ref.startswith(REF_PREFIX) or ref == REF_PREFIX:
-        raise CiProfileRefusal(f"GITHUB_REF must be a branch under {REF_PREFIX}")
+    if not REF_RE.fullmatch(ref):
+        raise CiProfileRefusal(f"GITHUB_REF must be {REF_PREFIX}<reviewed 40-character commit>")
     _equal(env, "GITHUB_WORKFLOW_REF", f"{REPOSITORY}/{WORKFLOW_PATH}@{ref}")
     run_id = _matching(env, "GITHUB_RUN_ID", _NUMBER_RE)
-    run_attempt = _matching(env, "GITHUB_RUN_ATTEMPT", _NUMBER_RE)
+    # A re-run would repeat an approval that was given once.
+    _equal(env, "GITHUB_RUN_ATTEMPT", "1")
+    run_attempt = "1"
 
     present = sorted(n for n, v in env.items() if n.upper() in _FORBIDDEN and v.strip())
     if present:

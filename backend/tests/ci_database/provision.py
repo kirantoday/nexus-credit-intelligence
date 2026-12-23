@@ -29,7 +29,19 @@ MAX_SERVER_AGE_SECONDS = 900
 SERVER_AGE_SQL = "SELECT EXTRACT(EPOCH FROM clock_timestamp() - pg_postmaster_start_time())"
 DATABASES_SQL = "SELECT datname FROM pg_database"
 ROLES_SQL = "SELECT rolname FROM pg_roles WHERE rolname !~ '^pg_'"
+# A new database's `public` holds nothing until an extension is created in it.
+PUBLIC_OBJECTS_SQL = (
+    "SELECT (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+    "WHERE n.nspname = 'public') + (SELECT count(*) FROM pg_type t "
+    "JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 'public')"
+)
 _ROLE_OPTIONS = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
+
+
+def _verify_empty(connection: Any) -> None:
+    verify.verify_revision(connection, None)
+    if run(connection, PUBLIC_OBJECTS_SQL).scalar() != 0:
+        raise CiVerificationError("functions or types already exist in public")
 
 
 def verify_untouched_server(connection: Any, profile: CiProfile) -> None:
@@ -44,7 +56,7 @@ def verify_untouched_server(connection: Any, profile: CiProfile) -> None:
         raise CiVerificationError("the server already holds other roles")
     if list(run(connection, verify.EXTENSION_SQL)):
         raise CiVerificationError("the server already has extensions installed")
-    verify.verify_revision(connection, None)
+    _verify_empty(connection)
 
 
 def create_database(connection: Any, profile: CiProfile) -> None:
@@ -69,7 +81,7 @@ def prepare_database(connection: Any, profile: CiProfile) -> None:
     """On the new database, in autocommit: extensions, then the bootstrap role
     loses its password so no later step can sign in with it."""
     verify.verify_target(connection, profile)
-    verify.verify_revision(connection, None)
+    _verify_empty(connection)
     for name, (_, schema) in verify.EXTENSIONS.items():
         run(connection, f"CREATE EXTENSION {name} WITH SCHEMA {schema}")
     run(connection, "REVOKE CREATE ON SCHEMA public FROM PUBLIC")

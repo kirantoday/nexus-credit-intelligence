@@ -80,7 +80,7 @@ def test_a_complete_ci_environment_is_accepted(purpose: str, role: str) -> None:
     ],
 )
 def test_every_required_value_is_required(name: str) -> None:
-    _refused(ci_environment(**{name: None}))
+    assert name in _refused(ci_environment(**{name: None}))
 
 
 @pytest.mark.parametrize(
@@ -95,6 +95,8 @@ def test_every_required_value_is_required(name: str) -> None:
         ("GITHUB_EVENT_NAME", "schedule"),
         ("GITHUB_REF", "refs/heads/main"),
         ("GITHUB_REF", "refs/heads/ci-database/"),
+        ("GITHUB_REF", "refs/heads/ci-database/first-run"),
+        ("GITHUB_REF", "refs/heads/ci-database/" + "c3" * 20 + "/again"),
         ("GITHUB_WORKFLOW_REF", "kirantoday/nexus-credit-intelligence/.github/workflows/ci.yml@x"),
         ("GITHUB_RUN_ID", "0"),
         ("GITHUB_RUN_ID", "999999"),  # does not match the database name
@@ -110,7 +112,9 @@ def test_every_required_value_is_required(name: str) -> None:
     ],
 )
 def test_wrong_values_are_refused(name: str, value: str) -> None:
-    _refused(ci_environment(**{name: value}))
+    # Two values are individually well formed and fail a cross-check instead.
+    reason = {"999999": "NEXUS_CI_DB_NAME", "nexus-disposable:" + "b2" * 16: "independent"}
+    assert reason.get(value, name) in _refused(ci_environment(**{name: value}))
 
 
 @pytest.mark.parametrize(

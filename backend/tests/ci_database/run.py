@@ -54,20 +54,30 @@ def _provision(profile: CiProfile, factory: Callable[..., Any]) -> None:
             provision.prepare_database(connection, profile)
 
 
-def _verify(profile: CiProfile, factory: Callable[..., Any]) -> None:
+def _verify(profile: CiProfile, factory: Callable[..., Any]) -> list[str]:
     """As the restricted role: identity, limits, and the worker's schema preflight."""
     with isolation.permitted_database(profile.url()):
         engine = _engine(factory, profile.url(), search_path="nexus,public")
         with engine.connect() as connection, connection.begin():
             verify.run(connection, "SET TRANSACTION READ ONLY")
             verify.verify_target(connection, profile)
-            verify.verify_extensions(connection)
+            version = verify.verify_server(connection, profile, database=profile.database)
+            extensions = verify.verify_extensions(connection)
             verify.verify_revision(connection, "0023")
             verify.verify_tester_grants(connection, "0023")
             with Session(bind=connection) as session:
                 problems = embedding_schema_repository.find_schema_problems(session)
             if problems:
                 raise CiVerificationError(f"schema preflight reported {len(problems)} problem(s)")
+    # Observed values only, printed after every check passed. No identifiers.
+    return [
+        f"server_version_num={version}",
+        *(f"{name}={v}@{schema}" for name, (v, schema) in sorted(extensions.items())),
+        "database_identity=verified",
+        "final_revision=0023",
+        "restricted_role=verified",
+        "schema_preflight=passed",
+    ]
 
 
 def main(
@@ -87,10 +97,11 @@ def main(
     try:
         profile = load_profile(env, purpose=args.command)
         isolation.install()
+        evidence: list[str] = []
         if args.command == "provision":
             _provision(profile, factory)
         elif args.command == "verify":
-            _verify(profile, factory)
+            evidence = _verify(profile, factory)
         else:
             with isolation.permitted_database(profile.url()):
                 migrate.run_stage(_engine(factory, profile.url()), profile, args.stage)
@@ -104,6 +115,8 @@ def main(
         state = getattr(getattr(exc, "orig", None), "sqlstate", None)
         print(f"failed: {type(exc).__name__} (sqlstate {state})", file=sys.stderr)
         return 1
+    for line in evidence:
+        print(f"evidence: {line}")
     print(f"{args.command}: ok")
     return 0
 

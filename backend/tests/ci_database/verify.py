@@ -17,7 +17,8 @@ from sqlalchemy import text
 from app.db.base import NEXUS_SCHEMA, Base
 from tests.ci_database.profile import BOOTSTRAP_ROLE, TESTER_ROLE, CiProfile
 
-# pgvector/pgvector:0.8.0-pg17 (see docs/proposed/ADR-022).
+# pgvector/pgvector:0.8.0-pg17 (ADR-022). Review the pinned image before each
+# authorized run.
 SERVER_VERSION_NUM = "170006"
 EXTENSIONS = {"vector": ("0.8.0", "public"), "pg_trgm": ("1.6", "public")}
 
@@ -48,11 +49,16 @@ EXTENSION_SQL = (
     "SELECT e.extname, e.extversion, n.nspname FROM pg_extension e "
     "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname <> 'plpgsql'"
 )
-SCHEMA_SQL = "SELECT count(*) FROM pg_namespace WHERE nspname = :schema"
+# `pg_` is reserved by PostgreSQL, so no user schema can hide behind it.
+SCHEMAS_SQL = (
+    "SELECT nspname FROM pg_namespace "
+    "WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'"
+)
 TABLES_SQL = "SELECT tablename FROM pg_tables WHERE schemaname = :schema"
-FOREIGN_TABLES_SQL = (
-    "SELECT count(*) FROM pg_tables "
-    "WHERE schemaname NOT IN ('pg_catalog', 'information_schema', :schema)"
+# Every kind of relation: tables, views, sequences, foreign tables and types.
+FOREIGN_RELATIONS_SQL = (
+    "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname !~ '^pg_' AND n.nspname NOT IN ('information_schema', :schema)"
 )
 REVISION_SQL = f"SELECT version_num FROM {NEXUS_SCHEMA}.alembic_version"  # noqa: S608
 # Explicit casts: these functions are overloaded, so parameter types must be stated.
@@ -75,7 +81,7 @@ def run(connection: Any, sql: str, **params: Any) -> Any:
     return connection.execute(text(sql), params)
 
 
-def verify_server(connection: Any, profile: CiProfile, *, database: str) -> None:
+def verify_server(connection: Any, profile: CiProfile, *, database: str) -> str:
     """Identity of the server, the database name and the connected role."""
     name, user, session_user, cluster, version = run(connection, SERVER_SQL).one()
     if name != database:
@@ -88,6 +94,7 @@ def verify_server(connection: Any, profile: CiProfile, *, database: str) -> None
         raise CiVerificationError("the server nonce was not set when the server started")
     if version != SERVER_VERSION_NUM:
         raise CiVerificationError("unexpected PostgreSQL server version")
+    return str(version)
 
 
 def verify_target(connection: Any, profile: CiProfile) -> None:
@@ -105,10 +112,11 @@ def verify_target(connection: Any, profile: CiProfile) -> None:
             raise CiVerificationError("the connected role is a member of another role")
 
 
-def verify_extensions(connection: Any) -> None:
+def verify_extensions(connection: Any) -> dict[str, tuple[str, str]]:
     found = {name: (version, schema) for name, version, schema in run(connection, EXTENSION_SQL)}
     if found != EXTENSIONS:
         raise CiVerificationError("extensions, versions or schemas are not the expected ones")
+    return found
 
 
 def released_tables() -> frozenset[str]:
@@ -127,11 +135,12 @@ def expected_tables(revision: str) -> frozenset[str]:
 
 def verify_revision(connection: Any, revision: str | None) -> None:
     """`None` means nothing has been applied: no application schema at all."""
-    if run(connection, FOREIGN_TABLES_SQL, schema=NEXUS_SCHEMA).scalar() != 0:
-        raise CiVerificationError("tables exist outside the application schema")
+    schemas = {r[0] for r in run(connection, SCHEMAS_SQL)}
+    if schemas != ({"public"} if revision is None else {"public", NEXUS_SCHEMA}):
+        raise CiVerificationError("the schemas are not the expected ones")
+    if run(connection, FOREIGN_RELATIONS_SQL, schema=NEXUS_SCHEMA).scalar() != 0:
+        raise CiVerificationError("relations exist outside the application schema")
     if revision is None:
-        if run(connection, SCHEMA_SQL, schema=NEXUS_SCHEMA).scalar() != 0:
-            raise CiVerificationError("the application schema already exists")
         return
     found = frozenset(r[0] for r in run(connection, TABLES_SQL, schema=NEXUS_SCHEMA))
     if found != expected_tables(revision):
